@@ -11,8 +11,9 @@ import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "../src/rem
 import { HybridLLM } from "../src/hybrid-llm.js";
 import { RemoteEmbedder } from "../src/remote-embed.js";
 import { postModelJson } from "../src/remote-http.js";
-import { isRemoteModel, formatQueryForEmbedding, formatDocForEmbedding, getDefaultLLM, setDefaultLLM, LlamaCpp, resolveEmbedContextSize, resolveEmbedPromptFormat, resetEmbedPromptFormatCacheForTest } from "../src/llm.js";
+import { isRemoteModel, formatQueryForEmbedding, formatDocForEmbedding, getDefaultLLM, setDefaultLLM, LlamaCpp, resolveEmbedContextSize, resolveEmbedPromptFormat } from "../src/llm.js";
 import type { LLM, EmbeddingResult, RerankResult, Queryable, GenerateResult, ModelInfo } from "../src/llm.js";
+import { useHermeticEmbedConfig } from "./_helpers/hermetic-config.js";
 
 // =============================================================================
 // Mock HTTP server
@@ -1210,22 +1211,7 @@ describe("isRemoteModel", () => {
 describe("formatQueryForEmbedding with remote models", () => {
   // Hermetic: the default (auto) behavior must not depend on the host's
   // ~/.config/qmd/index.yml, which may set embed_prompt_format.
-  let savedConfigDir: string | undefined;
-  let savedPromptFormat: string | undefined;
-  beforeEach(() => {
-    savedConfigDir = process.env.QMD_CONFIG_DIR;
-    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
-    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
-    delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    resetEmbedPromptFormatCacheForTest();
-  });
-  afterEach(() => {
-    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
-    else process.env.QMD_CONFIG_DIR = savedConfigDir;
-    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
-    resetEmbedPromptFormatCacheForTest();
-  });
+  useHermeticEmbedConfig();
 
   it("should return raw query for remote models", () => {
     expect(formatQueryForEmbedding("test query", "BAAI/bge-m3")).toBe("test query");
@@ -1266,22 +1252,7 @@ describe("formatQueryForEmbedding with remote models", () => {
 
 describe("formatDocForEmbedding with remote models", () => {
   // Hermetic: same isolation as the query formatter block above.
-  let savedConfigDir: string | undefined;
-  let savedPromptFormat: string | undefined;
-  beforeEach(() => {
-    savedConfigDir = process.env.QMD_CONFIG_DIR;
-    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
-    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
-    delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    resetEmbedPromptFormatCacheForTest();
-  });
-  afterEach(() => {
-    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
-    else process.env.QMD_CONFIG_DIR = savedConfigDir;
-    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
-    resetEmbedPromptFormatCacheForTest();
-  });
+  useHermeticEmbedConfig();
 
   it("should return raw text for remote models", () => {
     expect(formatDocForEmbedding("doc text", undefined, "BAAI/bge-m3")).toBe("doc text");
@@ -1549,22 +1520,7 @@ describe("createConfiguredLLM — fork remote path (A.1)", () => {
 describe("createConfiguredLLM — trust alignment (B.1)", () => {
   // Hermetic config isolation (same idiom as the format tests above): the
   // assertions must not depend on the host's ~/.config/qmd/index.yml.
-  let savedConfigDir: string | undefined;
-  let savedPromptFormat: string | undefined;
-  beforeEach(() => {
-    savedConfigDir = process.env.QMD_CONFIG_DIR;
-    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
-    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
-    delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    resetEmbedPromptFormatCacheForTest();
-  });
-  afterEach(() => {
-    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
-    else process.env.QMD_CONFIG_DIR = savedConfigDir;
-    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
-    resetEmbedPromptFormatCacheForTest();
-  });
+  useHermeticEmbedConfig();
 
   it("activates the remote backend from env vars with no project-local config", async () => {
     const llm = await withQmdEnv(

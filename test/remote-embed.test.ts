@@ -3,7 +3,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, RemoteEmbedder, type CollectionConfig, type QMDStore } from "../src/index.js";
-import { LlamaCpp, DEFAULT_EMBED_MODEL_URI as DEFAULT_EMBED_MODEL, formatDocForEmbedding, formatQueryForEmbedding, pullModels, resetEmbedPromptFormatCacheForTest, setNodeLlamaCppModuleForTest, withLLMSessionForLlm } from "../src/llm.js";
+import { LlamaCpp, DEFAULT_EMBED_MODEL_URI as DEFAULT_EMBED_MODEL, formatDocForEmbedding, formatQueryForEmbedding, pullModels, setNodeLlamaCppModuleForTest, withLLMSessionForLlm } from "../src/llm.js";
+import { useHermeticEmbedConfig } from "./_helpers/hermetic-config.js";
 import { getEmbeddingFingerprint, createStore as openInternal } from "../src/store.js";
 import { sensitiveDigest, type SensitiveSnapshot } from "../src/trust.js";
 import { VEC_TABLE } from "../src/vec-layout.js";
@@ -63,22 +64,7 @@ describe("explicit remote embeddings", () => {
   // host's ~/.config/qmd/index.yml, which may set embed_prompt_format (the
   // fork's resolveEmbedPromptFormat reads it and would force-prefix remote
   // queries). Same isolation class as the 3a361ee sdk.test.ts fix.
-  let savedConfigDir: string | undefined;
-  let savedPromptFormat: string | undefined;
-  beforeEach(() => {
-    savedConfigDir = process.env.QMD_CONFIG_DIR;
-    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
-    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
-    delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    resetEmbedPromptFormatCacheForTest();
-  });
-  afterEach(() => {
-    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
-    else process.env.QMD_CONFIG_DIR = savedConfigDir;
-    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
-    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
-    resetEmbedPromptFormatCacheForTest();
-  });
+  useHermeticEmbedConfig();
 
   test("public SDK update/embed/vector search uses SQLite and never loads a model or tokenizer", async () => {
     const native = forbidNative();
