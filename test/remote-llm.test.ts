@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "http";
-import { createConfiguredLLM } from "../src/configured-llm.js";
+import { createConfiguredLLM, resolveRemoteEmbedUri } from "../src/configured-llm.js";
 import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "../src/remote-llm.js";
 import { HybridLLM } from "../src/hybrid-llm.js";
 import { RemoteEmbedder } from "../src/remote-embed.js";
@@ -208,8 +208,11 @@ describe("RemoteLLM", () => {
         return {
           status: 200,
           body: {
+            // Integer markers keep every vector non-zero (RemoteEmbedder
+            // rejects all-zero embeddings) and exactly representable, so
+            // toEqual comparisons are not subject to float artifacts.
             data: parsed.input.map((text: string, i: number) => ({
-              embedding: [i * 0.1, i * 0.2],
+              embedding: [i + 1, i + 2],
               index: i,
             })),
           },
@@ -219,8 +222,8 @@ describe("RemoteLLM", () => {
       const llm = createRemoteLLM();
       const results = await llm.embedBatch(["text1", "text2", "text3"]);
       expect(results).toHaveLength(3);
-      expect(results[0]!.embedding).toEqual([0, 0]);
-      expect(results[2]!.embedding).toEqual([0.2, 0.4]);
+      expect(results[0]!.embedding).toEqual([1, 2]);
+      expect(results[2]!.embedding).toEqual([3, 4]);
     });
 
     it("should return empty array for empty input", async () => {
@@ -1429,61 +1432,99 @@ describe("Local-only LlamaCpp path", () => {
 //   A.1 URI bridge (configured-llm), A.2 embedBatch delegation, A.3 probe
 // =============================================================================
 
-describe("createConfiguredLLM — remote-embed URI bridge (A.1)", () => {
-  it("uses a models.embed http[s] URI directly (upstream-native form)", async () => {
-    const llm = await withQmdEnv({}, () => createConfiguredLLM({
-      embed: `${baseUrl()}#uri-model`,
-    }));
-    expect(llm).toBeInstanceOf(HybridLLM);
-    // Ruling: the vector tag is the plain configured model name, never the
-    // remote-openai:<sha256> identity RemoteEmbedder computes internally.
-    expect(llm.embedModelName).toBe("uri-model");
-    expect(llm.usesRemoteEmbedding).toBe(true);
+describe("resolveRemoteEmbedUri (A.1 resolver)", () => {
+  it("returns a models.embed http[s] URI directly", async () => {
+    const uri = await withQmdEnv({}, () => resolveRemoteEmbedUri({ embed: `${baseUrl()}#uri-model` }));
+    expect(uri).toBe(`${baseUrl()}#uri-model`);
   });
 
-  it("prefers a models.embed http URI over env/YAML config", async () => {
-    const llm = await withQmdEnv(
+  it("synthesizes url#model from QMD_EMBED_API_URL + QMD_EMBED_API_MODEL", async () => {
+    const uri = await withQmdEnv(
       { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
-      () => createConfiguredLLM({ embed: `${baseUrl()}#uri-model` }),
+      () => resolveRemoteEmbedUri(),
     );
-    expect(llm.embedModelName).toBe("uri-model");
+    expect(uri).toBe(`${baseUrl()}#env-model`);
+  });
+
+  it("synthesizes url#model from YAML embed_api_url + embed_api_model", async () => {
+    const uri = await withQmdEnv({}, () => resolveRemoteEmbedUri({
+      embed_api_url: baseUrl(),
+      embed_api_model: "yaml-model",
+    }));
+    expect(uri).toBe(`${baseUrl()}#yaml-model`);
+  });
+
+  it("prefers env over YAML", async () => {
+    const uri = await withQmdEnv(
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
+      () => resolveRemoteEmbedUri({ embed_api_url: baseUrl(), embed_api_model: "yaml-model" }),
+    );
+    expect(uri).toBe(`${baseUrl()}#env-model`);
   });
 
   it("ignores a non-http models.embed and falls through to env config", async () => {
-    const llm = await withQmdEnv(
+    const uri = await withQmdEnv(
       { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
-      () => createConfiguredLLM({
-        embed: "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf",
-      }),
+      () => resolveRemoteEmbedUri({ embed: "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf" }),
     );
-    expect(llm).toBeInstanceOf(HybridLLM);
-    expect(llm.embedModelName).toBe("env-model");
+    expect(uri).toBe(`${baseUrl()}#env-model`);
   });
 
-  it("synthesizes the URI from QMD_EMBED_API_URL + QMD_EMBED_API_MODEL", async () => {
-    const llm = await withQmdEnv(
-      { QMD_EMBED_API_URL: `${baseUrl()}/`, QMD_EMBED_API_MODEL: "env-embed" },
-      () => createConfiguredLLM(),
-    );
-    expect(llm).toBeInstanceOf(HybridLLM);
-    expect(llm.embedModelName).toBe("env-embed");
+  it("returns null when nothing remote is configured", async () => {
+    const uri = await withQmdEnv({}, () => resolveRemoteEmbedUri());
+    expect(uri).toBeNull();
   });
 
-  it("synthesizes the URI from YAML embed_api_url + embed_api_model", async () => {
+  it("throws when url is set without model", async () => {
+    await expect(withQmdEnv({ QMD_EMBED_API_URL: baseUrl() }, () => resolveRemoteEmbedUri()))
+      .rejects.toThrow(/incomplete remote embedding/i);
+  });
+
+  it("throws when model is set without url", async () => {
+    await expect(withQmdEnv({ QMD_EMBED_API_MODEL: "bge-m3" }, () => resolveRemoteEmbedUri()))
+      .rejects.toThrow(/incomplete remote embedding/i);
+  });
+});
+
+describe("createConfiguredLLM — fork remote path (A.1)", () => {
+  it("builds HybridLLM(RemoteLLM) when embed_api_url+model are configured", async () => {
     const llm = await withQmdEnv({}, () => createConfiguredLLM({
       embed_api_url: baseUrl(),
       embed_api_model: "yaml-embed",
     }));
     expect(llm).toBeInstanceOf(HybridLLM);
     expect(llm.embedModelName).toBe("yaml-embed");
+    expect(llm.usesRemoteEmbedding).toBe(true);
   });
 
-  it("prefers env over YAML for the embed endpoint", async () => {
+  it("a models.embed http URI overrides the embed endpoint when the fork path is active", async () => {
     const llm = await withQmdEnv(
-      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-wins" },
-      () => createConfiguredLLM({ embed_api_url: baseUrl(), embed_api_model: "yaml-loses" }),
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
+      () => createConfiguredLLM({ embed: `${baseUrl()}#uri-model` }),
     );
-    expect(llm.embedModelName).toBe("env-wins");
+    expect(llm).toBeInstanceOf(HybridLLM);
+    // Ruling: the vector tag is the plain configured model name, never the
+    // remote-openai:<sha256> identity RemoteEmbedder computes internally.
+    expect(llm.embedModelName).toBe("uri-model");
+  });
+
+  it("leaves a bare models.embed http URI to LlamaCpp's native RemoteEmbedder path", async () => {
+    // Deliberate deviation from a literal reading of A.1 precedence #1: a bare
+    // models.embed URI (no embed_api_*) is NOT routed through HybridLLM.
+    // HybridLLM.truncateForEmbed requires the local tokenizer, which upstream's
+    // remote-embed tests forbid; LlamaCpp's native path carries embedOptions
+    // (dimensions/revision) and needs no tokenizer. See task-A-report.md.
+    const llm = await withQmdEnv({}, () => createConfiguredLLM({
+      embed: `${baseUrl()}#uri-model`,
+    }));
+    expect(llm).toBeInstanceOf(LlamaCpp);
+  });
+
+  it("returns the local backend when nothing remote is configured", async () => {
+    const llm = await withQmdEnv({}, () => createConfiguredLLM(undefined, {
+      embedModel: "hf:local/embed.gguf",
+    }));
+    expect(llm).toBeInstanceOf(LlamaCpp);
   });
 
   it("throws on incomplete remote config (url without model)", () => {
@@ -1503,7 +1544,7 @@ describe("RemoteLLM.embedBatch delegates to RemoteEmbedder (A.2)", () => {
     const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockImplementation(
       async (texts: string[]) => {
         chunkSizes.push(texts.length);
-        return texts.map((_, i) => [i * 0.1, 0.5]);
+        return texts.map((_, i) => [i, 0.5]);
       },
     );
     try {
@@ -1513,7 +1554,11 @@ describe("RemoteLLM.embedBatch delegates to RemoteEmbedder (A.2)", () => {
       expect(results).toHaveLength(100);
       // maxBatchSize 100 is capped by RemoteEmbedder's 64-input hard limit.
       expect(chunkSizes).toEqual([64, 36]);
-      expect(results[99]!.embedding).toEqual([99 * 0.1, 0.5]);
+      // Chunk-local indices prove order across the chunk boundary: the stub
+      // numbers vectors 0..len-1 within each request.
+      expect(results[63]!.embedding).toEqual([63, 0.5]);
+      expect(results[64]!.embedding).toEqual([0, 0.5]);
+      expect(results[99]!.embedding).toEqual([35, 0.5]);
     } finally {
       spy.mockRestore();
     }
@@ -1586,6 +1631,26 @@ describe("RemoteLLM.embedBatch delegates to RemoteEmbedder (A.2)", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("does not penalize the circuit breaker for caller-initiated aborts", async () => {
+    setMockHandler((_req, body) => {
+      const parsed = JSON.parse(body);
+      return {
+        status: 200,
+        body: {
+          data: parsed.input.map((_: string, i: number) => ({ embedding: [0.5], index: i })),
+        },
+      };
+    });
+    const llm = createRemoteLLM();
+    const controller = new AbortController();
+    controller.abort();
+    // Already-aborted signal: the embedder rejects before any HTTP request.
+    await expect(llm.embedBatch(["x"], { signal: controller.signal })).rejects.toThrow();
+    // The breaker stayed closed: a subsequent uncancelled call succeeds.
+    const results = await llm.embedBatch(["y"]);
+    expect(results[0]!.embedding).toEqual([0.5]);
   });
 });
 

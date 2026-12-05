@@ -21,6 +21,7 @@ import type {
   RerankOptions,
   RerankResult,
 } from "./llm.js";
+import { RemoteEmbedder, type RemoteEmbedOptions } from "./remote-embed.js";
 
 // =============================================================================
 // Configuration
@@ -117,6 +118,9 @@ class CircuitBreaker {
 /** Floor for halve-truncating a single oversized document during rerank recovery. */
 const RERANK_MIN_DOC_CHARS = 32;
 
+/** RemoteEmbedder's hard cap on inputs per request (see src/remote-embed.ts). */
+const REMOTE_EMBED_MAX_INPUTS = 64;
+
 /**
  * True when a rerank request failed because the payload exceeded what the
  * server/model can process (the whole batch, or a single very long document).
@@ -147,6 +151,8 @@ export class RemoteLLM implements LLM {
   private readonly rerankBreaker = new CircuitBreaker();
   private readonly expandBreaker = new CircuitBreaker();
   private expectedDimensions: number | null = null;
+  /** Upstream's OpenAI-compatible embedder; owns the /embeddings wire path. */
+  private readonly embedder: RemoteEmbedder;
 
   constructor(config: RemoteLLMConfig) {
     this.config = {
@@ -156,6 +162,10 @@ export class RemoteLLM implements LLM {
       maxBatchSize: 32,
       ...config,
     };
+    this.embedder = new RemoteEmbedder(
+      buildRemoteEmbedUri(this.config),
+      remoteEmbedderOptions(this.config),
+    );
   }
 
   get embedModelName(): string {
@@ -211,7 +221,7 @@ export class RemoteLLM implements LLM {
     return results[0] ?? null;
   }
 
-  async embedBatch(texts: string[], _options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
+  async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
     if (texts.length === 0) return [];
 
     if (!this.embedBreaker.canAttempt()) {
@@ -221,72 +231,48 @@ export class RemoteLLM implements LLM {
       );
     }
 
-    const batchSize = this.config.maxBatchSize;
+    // RemoteEmbedder hard-caps a request at 64 inputs; the configured batch
+    // size may be larger, so the effective chunk is the smaller of the two.
+    const batchSize = Math.min(this.config.maxBatchSize, REMOTE_EMBED_MAX_INPUTS);
     const results: (EmbeddingResult | null)[] = [];
 
     for (let i = 0; i < texts.length; i += batchSize) {
-      const batch = texts.slice(i, i + batchSize);
-      const batchResults = await this.embedBatchRequest(batch);
-      results.push(...batchResults);
+      const chunk = texts.slice(i, i + batchSize);
+      try {
+        const vectors = await this.embedder.embedBatch(chunk, options?.signal);
+        // Cross-call dimension check (kept from the fork's HTTP implementation):
+        // a model swap behind the same endpoint must not mix vector spaces.
+        if (vectors.length > 0) {
+          const dim = vectors[0]!.length;
+          if (this.expectedDimensions === null) {
+            this.expectedDimensions = dim;
+          } else if (dim !== this.expectedDimensions) {
+            throw new Error(
+              `Embedding dimension mismatch: expected ${this.expectedDimensions}, got ${dim}. ` +
+              `This usually means the remote model changed.`
+            );
+          }
+        }
+        this.embedBreaker.onSuccess();
+        // Ruling: results stay tagged with the plain configured model name —
+        // never RemoteEmbedder.modelName (remote-openai:<sha256>) — so
+        // production vectors keep their existing tag and need no re-embed.
+        results.push(...vectors.map(vector => ({
+          embedding: vector,
+          model: this.config.embedApiModel,
+        })));
+      } catch (err) {
+        // A caller-initiated abort is not endpoint unavailability; the fork's
+        // HTTP path ignored caller signals entirely, so the breaker must not
+        // be penalized for cancellations either.
+        if (!options?.signal?.aborted) {
+          this.embedBreaker.onFailure();
+        }
+        throw err;
+      }
     }
 
     return results;
-  }
-
-  private async embedBatchRequest(texts: string[]): Promise<(EmbeddingResult | null)[]> {
-    const url = normalizeUrl(this.config.embedApiUrl, "/embeddings");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (this.config.embedApiKey) {
-      headers["Authorization"] = `Bearer ${this.config.embedApiKey}`;
-    }
-
-    const body = JSON.stringify({
-      model: this.config.embedApiModel,
-      input: texts,
-    });
-
-    try {
-      const response = await fetchWithTimeout(url, {
-        method: "POST",
-        headers,
-        body,
-      }, this.config.embedReadTimeoutMs);
-
-      if (!response.ok) {
-        const errText = await response.text().catch(() => "");
-        throw new Error(`Embedding API returned ${response.status}: ${errText}`);
-      }
-
-      const json = await response.json() as {
-        data: { embedding: number[]; index: number }[];
-      };
-
-      // Validate dimensions consistency
-      if (json.data.length > 0) {
-        const dim = json.data[0]!.embedding.length;
-        if (this.expectedDimensions === null) {
-          this.expectedDimensions = dim;
-        } else if (dim !== this.expectedDimensions) {
-          throw new Error(
-            `Embedding dimension mismatch: expected ${this.expectedDimensions}, got ${dim}. ` +
-            `This usually means the remote model changed.`
-          );
-        }
-      }
-
-      // Sort by index to match input order
-      const sorted = [...json.data].sort((a, b) => a.index - b.index);
-      const results: (EmbeddingResult | null)[] = sorted.map(item => ({
-        embedding: item.embedding,
-        model: this.config.embedApiModel,
-      }));
-
-      this.embedBreaker.onSuccess();
-      return results;
-    } catch (err) {
-      this.embedBreaker.onFailure();
-      throw err;
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -586,6 +572,28 @@ export class RemoteLLM implements LLM {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/**
+ * Package the fork's (embedApiUrl, embedApiModel) config into upstream's
+ * canonical `http[s]://base#model-id` URI for RemoteEmbedder. The model name
+ * is percent-encoded so names containing URI-special characters survive the
+ * round trip (parseRemoteEmbedUri decodes the fragment).
+ */
+function buildRemoteEmbedUri(config: RemoteLLMConfig): string {
+  return `${config.embedApiUrl.replace(/\/+$/, "")}#${encodeURIComponent(config.embedApiModel)}`;
+}
+
+/**
+ * Upstream's security model keeps the credential an env-var NAME reference.
+ * Wire QMD_EMBED_API_KEY only when the fork actually has a key configured:
+ * keyless self-hosted endpoints (the common case, and production's) must not
+ * trip postModelJson's "Remote model credential unavailable" guard. A key
+ * that exists only in YAML cannot be expressed as an env reference; it
+ * surfaces as that guard's error instead of being silently dropped.
+ */
+function remoteEmbedderOptions(config: RemoteLLMConfig): RemoteEmbedOptions {
+  return config.embedApiKey ? { apiKeyEnv: "QMD_EMBED_API_KEY" } : {};
+}
 
 /**
  * Normalize a base URL and append a path, handling trailing slashes.
