@@ -5,19 +5,27 @@ import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "./remote-l
 import { isRemoteEmbedModel, parseRemoteEmbedUri } from "./remote-embed.js";
 
 /**
- * Resolve the ONE canonical remote-embed URI for the embed path.
+ * Resolve the ONE canonical remote-embed URI for the fork's RemoteLLM embed
+ * path.
  *
  * Precedence (highest first):
  * 1. models.embed set to an http[s]://...#model-id URI (upstream-native form)
  *    → used directly.
  * 2. QMD_EMBED_API_URL + QMD_EMBED_API_MODEL env → `${url}#${model}`.
  * 3. YAML models.embed_api_url + embed_api_model → same synthesis.
- * 4. Nothing → null (local-only backend).
+ * 4. Nothing → null.
  *
  * Fail-fast on half-configured remote embedding matches remoteConfigFromEnv:
  * a URL without a model (or vice versa) would otherwise silently install the
  * local backend and skip the remote pre-flight probe, so indexing would run
  * on the wrong embeddings.
+ *
+ * NOTE: this resolver selects the embed ENDPOINT for the fork's RemoteLLM.
+ * It does not by itself decide whether the fork's remote path is active —
+ * see createConfiguredLLM. A bare models.embed http URI (with no
+ * embed_api_url/embed_api_model) is intentionally left to LlamaCpp's native
+ * RemoteEmbedder path, which carries embedOptions (dimensions/revision) and
+ * does not require the local tokenizer that HybridLLM.truncateForEmbed needs.
  */
 export function resolveRemoteEmbedUri(models?: ModelsConfig): string | null {
   const cfgUri = models?.embed;
@@ -40,29 +48,36 @@ export function resolveRemoteEmbedUri(models?: ModelsConfig): string | null {
 /**
  * Build the LLM backend implied by config/env.
  *
- * Remote embedding is opt-in via resolveRemoteEmbedUri()/remoteConfigFromEnv().
- * When configured, a HybridLLM keeps local generation/tokenization/fallback
- * behavior while routing remote-capable operations through the OpenAI-compatible
- * API. The embed endpoint comes from the bridged URI (upstream's RemoteEmbedder
- * form); rerank/expand keep the fork's HTTP configuration.
+ * The fork's remote path (HybridLLM + RemoteLLM) is opt-in via the fork's own
+ * remote-embedding config: embed_api_url + embed_api_model from env or YAML
+ * (remoteConfigFromEnv). When configured, a HybridLLM keeps local
+ * generation/tokenization/fallback behavior while routing remote-capable
+ * operations through the OpenAI-compatible API; RemoteLLM's embedder is
+ * upstream's RemoteEmbedder, fed the canonical URI from resolveRemoteEmbedUri.
+ *
+ * A bare models.embed http URI is NOT routed through here. It stays on
+ * LlamaCpp's native RemoteEmbedder path (LlamaCpp receives it as embedModel +
+ * embedOptions), which is what upstream's remote-embed tests exercise: those
+ * tests forbid the local tokenizer, and HybridLLM.truncateForEmbed always
+ * invokes it. Routing a bare models.embed URI through HybridLLM would therefore
+ * break that path, so the fork's remote path is gated on embed_api_* instead.
  */
 export function createConfiguredLLM(
   models?: ModelsConfig,
   localConfig: LlamaCppConfig = {},
 ): LLM {
-  const embedUri = resolveRemoteEmbedUri(models);
-  const local = new LlamaCpp(localConfig);
-  if (!embedUri) return local;
-
-  const { apiBase, modelId } = parseRemoteEmbedUri(embedUri);
-  // Read the rest of the remote settings (rerank/expand endpoints, timeouts,
-  // keys). Null when only a models.embed URI is configured; the embed endpoint
-  // always comes from the bridged URI regardless of precedence.
   const remoteConfig = remoteConfigFromEnv(models);
-  const config: RemoteLLMConfig = {
-    ...(remoteConfig ?? ({} as RemoteLLMConfig)),
-    embedApiUrl: apiBase,
-    embedApiModel: modelId,
-  };
+  const local = new LlamaCpp(localConfig);
+  if (!remoteConfig) return local;
+
+  // Fork remote path is active. Pick the embed endpoint: a models.embed http
+  // URI (upstream-native) wins; otherwise the resolver synthesizes the same
+  // url#model that remoteConfigFromEnv already read from env/YAML.
+  let config: RemoteLLMConfig = remoteConfig;
+  const embedUri = resolveRemoteEmbedUri(models);
+  if (embedUri) {
+    const { apiBase, modelId } = parseRemoteEmbedUri(embedUri);
+    config = { ...remoteConfig, embedApiUrl: apiBase, embedApiModel: modelId };
+  }
   return new HybridLLM(new RemoteLLM(config), local);
 }
