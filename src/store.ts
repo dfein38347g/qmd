@@ -4330,13 +4330,23 @@ async function chunkDocumentByTokensWithLlm(
   chunkStrategy: ChunkStrategy = "regex",
   signal?: AbortSignal
 ): Promise<{ text: string; pos: number; tokens: number }[]> {
-  // Remote backends have no local tokenizer: chunk in character space without
-  // initializing a local model. Covers the fork's env/YAML remote backend
-  // (usesRemoteEmbedding, plain model name) and upstream's native remote-openai
-  // URI mode. Fixed remote format: the surrogate-safe character chunker, never
-  // a token-truncation pass. Tokens are estimates.
-  if (llm.usesRemoteEmbedding === true || llm.embedModelName?.startsWith("remote-openai:")) {
+  // Fork remote backend (env/YAML embed_api_* config, plain model name): no
+  // local tokenizer is available, so chunk in character space without
+  // initializing a local model. Fixed remote format: the surrogate-safe
+  // character chunker, never a token-truncation pass. Tokens are estimates.
+  if (llm.usesRemoteEmbedding === true) {
     return chunkDocumentCharSpace(content, maxTokens, overlapTokens, windowTokens, filepath, chunkStrategy, signal);
+  }
+  // Upstream-native remote-openai: URI mode: upstream v2.9.0's fixed chunking
+  // (CHUNK_SIZE_CHARS/OVERLAP/WINDOW, /4 token estimate, no AST pass). This is
+  // what the "char3600-overlap540/v1" component of RemoteEmbedder's space
+  // identity declares — do not reroute it through the fork's 2700-char chunker.
+  if (llm.embedModelName?.startsWith("remote-openai:")) {
+    signal?.throwIfAborted();
+    // Fixed remote format v1: the existing surrogate-safe character chunker,
+    // never a local tokenizer or token-truncation pass. Tokens are estimates.
+    return chunkDocument(content, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS, CHUNK_WINDOW_CHARS)
+      .map(chunk => ({ ...chunk, tokens: Math.ceil(chunk.text.length / 4) }));
   }
   // Use moderate chars/token estimate (prose ~4, code ~2, mixed ~3)
   // If chunks exceed limit, they'll be re-split with actual ratio
