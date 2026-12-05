@@ -19,7 +19,10 @@ type WriteCallback = (err?: Error | null) => void;
 type NodeLlamaCppModule = {
   getLlama: (options: Record<string, unknown>) => Promise<Llama>;
   getLlamaGpuTypes?: (include?: "supported" | "allValid") => Promise<LlamaGpuMode[]>;
-  resolveModelFile: (model: string, cacheDir: string) => Promise<string>;
+  resolveModelFile: (
+    model: string,
+    optionsOrDirectory?: string | { directory?: string; cli?: boolean },
+  ) => Promise<string>;
   LlamaChatSession: new (options: { contextSequence: unknown }) => {
     prompt: (prompt: string, options?: Record<string, unknown>) => Promise<string>;
   };
@@ -39,6 +42,7 @@ export function setNodeLlamaCppModuleForTest(module: NodeLlamaCppModule | null):
   failedGpuInitModes.clear();
   noGpuAccelerationWarningShown = false;
   cpuForcedPrebuiltFallbackWarningShown = false;
+  llamaDirWritableOverride = undefined;
 }
 
 type StdoutWrite = typeof process.stdout.write;
@@ -73,8 +77,11 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
 }
 
 import { homedir } from "os";
-import { join } from "path";
-import { existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { dirname, join } from "path";
+import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { createRequire } from "node:module";
+import { RemoteEmbedder, isRemoteEmbedModel, type RemoteEmbedOptions } from "./remote-embed.js";
+import { JevReranker, isJevModel, type JevRerankOptions } from "./jev.js";
 
 // =============================================================================
 // Embedding Formatting Functions
@@ -169,8 +176,6 @@ export function resolveEmbedPromptFormat(config?: ModelsConfig): EmbedPromptForm
  * Format a query for embedding.
  * Uses nomic-style task prefix format for embeddinggemma (default).
  * Uses Qwen3-Embedding instruct format when a Qwen embedding model is active.
- * Remote models receive raw text (they handle their own formatting), unless
- * promptFormat opts in to client-side formatting.
  */
 export function formatQueryForEmbedding(
   query: string,
@@ -185,7 +190,7 @@ export function formatQueryForEmbedding(
   // A remote server does not apply model-specific prefixes. Under "auto" we
   // keep that contract and pass text through; an explicit opt-in formats here
   // instead, for servers (e.g. llama-swap + EmbeddingGemma) that do not.
-  if (isRemoteModel(uri) && !forced) return query;
+  if ((uri.startsWith("remote-openai:") || isRemoteEmbedModel(uri) || isRemoteModel(uri)) && !forced) return query;
   if (isQwen3EmbeddingModel(uri) || fmt === "qwen3") {
     return `Instruct: Retrieve relevant documents for the given query\nQuery: ${query}`;
   }
@@ -196,8 +201,6 @@ export function formatQueryForEmbedding(
  * Format a document for embedding.
  * Uses nomic-style format with title and text fields (default).
  * Qwen3-Embedding encodes documents as raw text without special prefixes.
- * Remote models receive raw text (they handle their own formatting), unless
- * promptFormat opts in to client-side formatting.
  */
 export function formatDocForEmbedding(
   text: string,
@@ -210,12 +213,40 @@ export function formatDocForEmbedding(
     ? normaliseEmbedPromptFormat(promptFormat)
     : resolveEmbedPromptFormat();
   const forced = fmt !== "auto";
-  if (isRemoteModel(uri) && !forced) return title ? `${title}\n${text}` : text;
+  if ((uri.startsWith("remote-openai:") || isRemoteEmbedModel(uri) || isRemoteModel(uri)) && !forced) {
+    return title ? `${title}\n${text}` : text;
+  }
   if (isQwen3EmbeddingModel(uri) || fmt === "qwen3") {
     // Qwen3-Embedding: documents are raw text, no task prefix
     return title ? `${title}\n${text}` : text;
   }
   return `title: ${title || "none"} | text: ${text}`;
+}
+
+// =============================================================================
+// Build Writability Check
+// =============================================================================
+
+const llamaCppRequire = createRequire(import.meta.url);
+
+/** Test override for canWriteLlamaDir(); `undefined` uses the real probe. */
+let llamaDirWritableOverride: boolean | undefined;
+
+export function setLlamaDirWritableForTest(writable: boolean | undefined): void {
+  llamaDirWritableOverride = writable;
+}
+
+/** Whether node-llama-cpp can write to its llama/ directory (false on NixOS). */
+export function canWriteLlamaDir(pkgDir?: string): boolean {
+  if (llamaDirWritableOverride !== undefined) return llamaDirWritableOverride;
+  try {
+    // Resolve the exported entry point: package.json is not an exported subpath.
+    const dir = pkgDir ?? dirname(dirname(llamaCppRequire.resolve("node-llama-cpp")));
+    accessSync(join(dir, "llama"), constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // =============================================================================
@@ -278,6 +309,7 @@ export type ModelInfo = {
  * Options for embedding
  */
 export type EmbedOptions = {
+  signal?: AbortSignal;
   model?: string;
   isQuery?: boolean;
   title?: string;
@@ -296,6 +328,7 @@ export type GenerateOptions = {
  * Options for reranking
  */
 export type RerankOptions = {
+  signal?: AbortSignal;
   model?: string;
 };
 
@@ -384,15 +417,13 @@ export type ModelResolutionConfig = {
 };
 
 export function resolveEmbedModel(config?: ModelResolutionConfig): string {
-  return config?.embed || process.env.QMD_EMBED_MODEL || DEFAULT_EMBED_MODEL;
+  const model = config?.embed || process.env.QMD_EMBED_MODEL || DEFAULT_EMBED_MODEL;
+  if (typeof model !== "string") throw new Error("Embedding model must be a single URI string");
+  return model;
 }
 
 export function resolveGenerateModel(config?: ModelResolutionConfig): string {
   return config?.generate || process.env.QMD_GENERATE_MODEL || DEFAULT_GENERATE_MODEL;
-}
-
-export function resolveRerankModel(config?: ModelResolutionConfig): string {
-  return config?.rerank || process.env.QMD_RERANK_MODEL || DEFAULT_RERANK_MODEL;
 }
 
 /**
@@ -403,6 +434,12 @@ export function resolveRerankModel(config?: ModelResolutionConfig): string {
 export function resolveEmbedContextSize(): number {
   const v = parseInt(process.env.QMD_EMBED_CONTEXT_SIZE ?? "", 10);
   return Number.isFinite(v) && v > 0 ? v : 2048;
+}
+
+export function resolveRerankModel(config?: ModelResolutionConfig): string {
+  const model = config?.rerank || process.env.QMD_RERANK_MODEL || DEFAULT_RERANK_MODEL;
+  if (typeof model !== "string") throw new Error("Rerank model must be a single URI string");
+  return model;
 }
 
 export function resolveModels(config?: ModelResolutionConfig): Required<ModelResolutionConfig> {
@@ -458,7 +495,13 @@ const GGUF_MAGIC = Buffer.from("GGUF");
 export type GgufFileInspection = {
   exists: boolean;
   valid: boolean;
-  kind: "missing" | "gguf" | "html" | "invalid";
+  /**
+   * "html" and "invalid" mean the header was read and is confirmed bad.
+   * "unreadable" means the read itself failed, so nothing is known about the
+   * content. The two stay distinct because only the first justifies deleting
+   * the file.
+   */
+  kind: "missing" | "gguf" | "html" | "invalid" | "unreadable";
   sizeBytes?: number;
   magic?: string;
   details: string;
@@ -528,10 +571,13 @@ export function inspectGgufFile(filePath: string): GgufFileInspection {
       details: `not valid GGUF (expected magic "GGUF", got "${magic}", ${formatModelFileSize(sizeBytes)})`,
     };
   } catch (error) {
+    // stat/open/read threw, so the header was never seen. Reporting this as
+    // "invalid" would claim a verdict no read supports, and `magic` stays
+    // undefined for the same reason.
     return {
       exists: true,
       valid: false,
-      kind: "invalid",
+      kind: "unreadable",
       sizeBytes,
       details: `cannot read model file: ${error instanceof Error ? error.message : String(error)}`,
     };
@@ -547,10 +593,27 @@ function validateGgufFile(filePath: string, modelUri: string): void {
   const inspection = inspectGgufFile(filePath);
   if (!inspection.exists || inspection.valid) return; // let downstream handle missing files
 
-  // Remove the bad file so the next attempt re-downloads
+  // A read that failed says nothing about the bytes on disk. Deleting here
+  // throws away a file that is usually fine (fd exhaustion, a concurrent
+  // loader, a volume that briefly went away) and re-downloading it can cost
+  // gigabytes, so surface the real error and leave the file alone.
+  if (inspection.kind === "unreadable") {
+    throw new Error(
+      `Model file could not be read, so it could not be validated (${inspection.details}).\n` +
+      `Model: ${modelUri}\n` +
+      `Path:  ${filePath}\n\n` +
+      `The file has been left in place. If this repeats, check open file limits, ` +
+      `permissions, and whether the volume holding the model cache is still mounted.`
+    );
+  }
+
+  // Confirmed bad content: remove it so the next attempt re-downloads.
+  let removed = true;
   try {
     unlinkSync(filePath);
-  } catch { /* best effort */ }
+  } catch {
+    removed = false;
+  }
 
   if (inspection.kind === "html") {
     throw new Error(
@@ -570,13 +633,26 @@ function validateGgufFile(filePath: string, modelUri: string): void {
     `Model file is not valid GGUF (expected magic "GGUF", got "${inspection.magic ?? "unknown"}", file is ${formatModelFileSize(inspection.sizeBytes ?? 0)}).\n` +
     `Model: ${modelUri}\n` +
     `Path:  ${filePath}\n\n` +
-    `The file has been removed. Run the command again to re-download.`
+    (removed
+      ? `The file has been removed. Run the command again to re-download.`
+      : `The file could NOT be removed. Delete it manually, then run the command again.`)
   );
+}
+
+
+/**
+ * node-llama-cpp prints a multi-line download progress bar when the second
+ * argument is a directory string (`cli` defaults to true). Agent transcripts
+ * capture that as thousands of tokens. Always pass an options object so the
+ * bar is off unless the caller opts in (#776).
+ */
+function resolveModelFileArgs(cacheDir: string, cli = false): { directory: string; cli: boolean } {
+  return { directory: cacheDir, cli };
 }
 
 export async function pullModels(
   models: string[],
-  options: { refresh?: boolean; cacheDir?: string } = {}
+  options: { refresh?: boolean; cacheDir?: string; cli?: boolean } = {}
 ): Promise<PullResult[]> {
   const cacheDir = options.cacheDir || MODEL_CACHE_DIR;
   if (!existsSync(cacheDir)) {
@@ -585,6 +661,15 @@ export async function pullModels(
 
   const results: PullResult[] = [];
   for (const model of models) {
+    if (isJevModel(model)) {
+      new JevReranker(model); // Configuration only: no HTTP or local download.
+      continue;
+    }
+    if (isRemoteEmbedModel(model)) {
+      // Validate, but never probe or download a configured HTTP embedding model.
+      new RemoteEmbedder(model);
+      continue;
+    }
     let refreshed = false;
     const hfRef = parseHfUri(model);
     const filename = model.split("/").pop();
@@ -619,7 +704,7 @@ export async function pullModels(
     }
 
     const { resolveModelFile } = await loadNodeLlamaCpp();
-    const path = await resolveModelFile(model, cacheDir);
+    const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
     validateGgufFile(path, model);
     const sizeBytes = existsSync(path) ? statSync(path).size : 0;
     if (hfRef && filename) {
@@ -686,7 +771,7 @@ export interface LLM {
   tokenize(text: string): Promise<readonly LlamaToken[]>;
 
   /**
-   * Detokenize tokens back to text using the embedding model's tokenizer.
+   * Detokenize tokens back to text.
    */
   detokenize(tokens: readonly LlamaToken[]): Promise<string>;
 
@@ -724,8 +809,10 @@ export interface LLM {
 
 export type LlamaCppConfig = {
   embedModel?: string;
+  embedOptions?: RemoteEmbedOptions;
   generateModel?: string;
   rerankModel?: string;
+  rerankOptions?: JevRerankOptions;
   modelCacheDir?: string;
   /**
    * Context size used for query expansion generation contexts.
@@ -792,6 +879,62 @@ export function resolveSafeParallelism(options: ParallelismOptions): number {
   return Math.max(1, options.computed);
 }
 
+/** Measured nomic-embed / embeddinggemma-300M embedding-context cost at 2048 tokens. */
+export const BASELINE_EMBED_CONTEXT_MB = 150;
+
+/**
+ * VRAM to leave free when sizing the embedding-context pool so `query` can
+ * still create a rerank context afterwards. Matches the 1000 MB figure
+ * `ensureRerankContexts` already uses as its per-context cost.
+ */
+export const EMBED_POOL_RERANK_RESERVE_MB = 1000;
+
+/**
+ * GPU embedding-context pool size from free VRAM.
+ *
+ * Uses 25% of (free − reserve), then clamps to `[1, cap]`. The reserve keeps
+ * the pool from consuming the memory `query` needs next for the reranker (#799).
+ */
+export function computeGpuContextPoolSize(options: {
+  freeMB: number;
+  perContextMB: number;
+  reserveMB?: number;
+  cap?: number;
+}): number {
+  const perContextMB = Math.max(1, options.perContextMB);
+  const reserveMB = Math.max(0, options.reserveMB ?? 0);
+  const cap = options.cap ?? 8;
+  const usableMB = Math.max(0, options.freeMB - reserveMB);
+  const maxByVram = Math.floor((usableMB * 0.25) / perContextMB);
+  return Math.max(1, Math.min(cap, maxByVram));
+}
+
+/**
+ * Estimate one embedding context's VRAM from the GGUF weight-file size.
+ *
+ * Small models (nomic / embeddinggemma-class, ≲350 MB) stay at the measured
+ * 150 MB baseline so default `qmd embed` throughput is unchanged. Larger
+ * files — Qwen3-Embedding-0.6B-Q8 is ~640 MB — were measured at ~1190 MB per
+ * 2048-token context, about 1.85× the weight file, because the KV cache
+ * dominates (#799).
+ */
+export function estimateEmbedContextMB(options: {
+  modelBytes: number;
+  contextSize?: number;
+}): number {
+  const contextSize = options.contextSize && options.contextSize > 0 ? options.contextSize : 2048;
+  const modelMB = options.modelBytes / (1024 * 1024);
+  const ctxScale = contextSize / 2048;
+  if (!(modelMB > 0) || !Number.isFinite(modelMB)) {
+    return Math.max(1, Math.round(BASELINE_EMBED_CONTEXT_MB * ctxScale));
+  }
+  const SMALL_MODEL_MB = 350;
+  if (modelMB <= SMALL_MODEL_MB) {
+    return Math.max(1, Math.round(BASELINE_EMBED_CONTEXT_MB * ctxScale));
+  }
+  return Math.max(1, Math.round(modelMB * 1.85 * ctxScale));
+}
+
 export function resolveLlamaGpuMode(
   envValue = process.env.QMD_LLAMA_GPU,
   forceCpuValue = process.env.QMD_FORCE_CPU
@@ -808,6 +951,19 @@ export function resolveLlamaGpuMode(
 
   process.stderr.write(`QMD Warning: invalid QMD_LLAMA_GPU="${envValue}", using auto GPU selection.\n`);
   return "auto";
+}
+
+
+/** node-llama-cpp 3.20 made LlamaContextSequence.dispose() async (llama.cpp b10361).
+ * Context.onDispose fires sequence.dispose() without awaiting, so dispose the
+ * sequence first and wait, then dispose the parent context.
+ */
+async function disposeSequenceThenContext(
+  sequence: { dispose: () => void | Promise<void> } | undefined,
+  context: { dispose: () => Promise<void> },
+): Promise<void> {
+  if (sequence) await sequence.dispose();
+  await context.dispose();
 }
 
 async function disposeWithTimeout(resourceName: string, dispose: () => Promise<void>, timeoutMs = 1000): Promise<void> {
@@ -856,18 +1012,220 @@ function isCpuModeRequested(): boolean {
   return resolveLlamaGpuMode() === false;
 }
 
+// =============================================================================
+// Resource lifecycle
+// =============================================================================
+
+/**
+ * Explicit resource lifecycle for one LlamaCpp instance:
+ *
+ *   ready      → models/contexts may be loaded, borrowed and idle-unloaded.
+ *   unloading  → an idle unload is disposing detached contexts; new work parks
+ *                until the real disposal completes.
+ *   disposing  → terminal dispose() is running; new work is rejected and
+ *                already-running operations plus any idle unload finish before
+ *                resources are freed.
+ *   disposed   → terminal; every operation is rejected.
+ *
+ * Entering "unloading"/"disposing" happens synchronously, before the first
+ * await of the routine that owns it. That makes the readiness check and lease
+ * acquisition atomic with respect to each other: a caller either takes a lease
+ * first (and an idle unload then declines), or observes "unloading" and parks
+ * on its completion instead of borrowing a context that is being disposed.
+ */
+export type LlamaCppLifecycleState = "ready" | "unloading" | "disposing" | "disposed";
+
+/**
+ * What a terminal dispose() must wait for before touching native resources:
+ * already-running operations and any idle unload already in progress.
+ */
+type LlamaCppDisposePlan = {
+  pendingOperations: Promise<void>;
+  pendingUnload: Promise<void> | null;
+};
+
+/**
+ * Leases and transitions shared by an instance and every session opened on it.
+ *
+ * Session leases live here rather than in a per-call session manager so that a
+ * session opened through ANY entry point (withLLMSessionForLlm, withLLMSession,
+ * or a direct method call) is visible to the instance's own inactivity timer.
+ */
+class LlmResourceLifecycle {
+  private _state: LlamaCppLifecycleState = "ready";
+  private sessionLeases = 0;
+  private operationLeases = 0;
+  private unloadCompletion: Promise<void> | null = null;
+  private settleOperationDrain: (() => void) | null = null;
+  private disposeCompletion: Promise<void> | null = null;
+  private settleDisposeCompletion: (() => void) | null = null;
+
+  get state(): LlamaCppLifecycleState {
+    return this._state;
+  }
+
+  get isTerminal(): boolean {
+    return this._state === "disposing" || this._state === "disposed";
+  }
+
+  /**
+   * An idle unload may start only when nothing is leased and no transition
+   * already owns the resources.
+   */
+  get canUnload(): boolean {
+    return this._state === "ready" && this.sessionLeases === 0 && this.operationLeases === 0;
+  }
+
+  /** Take a session lease; parks while an idle unload is disposing resources. */
+  async acquireSessionLease(): Promise<void> {
+    await this.acquireLease(() => { this.sessionLeases += 1; });
+  }
+
+  releaseSessionLease(): void {
+    this.sessionLeases = Math.max(0, this.sessionLeases - 1);
+  }
+
+  /** Take an operation lease; parks while an idle unload is disposing resources. */
+  async acquireOperationLease(): Promise<void> {
+    await this.acquireLease(() => { this.operationLeases += 1; });
+  }
+
+  releaseOperationLease(): void {
+    this.operationLeases = Math.max(0, this.operationLeases - 1);
+    // A terminal dispose may be waiting for already-running operations. New
+    // operations are rejected once disposing, so this count only decreases.
+    if (this.operationLeases === 0 && this.settleOperationDrain) {
+      this.settleOperationDrain();
+      this.settleOperationDrain = null;
+    }
+  }
+
+  private async acquireLease(commit: () => void): Promise<void> {
+    for (;;) {
+      if (this._state === "ready") {
+        // Check and commit without awaiting: the state cannot change in between,
+        // so a competing idle unload either sees this lease or we wait for it.
+        commit();
+        return;
+      }
+      if (this._state !== "unloading") {
+        throw new Error("LLM has been disposed");
+      }
+      const completion = this.unloadCompletion;
+      if (completion) await completion;
+    }
+  }
+
+  /**
+   * Enter "unloading" when safe and dispose resources through `dispose`.
+   *
+   * Returns null when work is still leased or a transition owns the resources;
+   * otherwise a promise that resolves once disposal finished. It never rejects:
+   * failures are reported, because every parked caller depends on the
+   * completion resolving and a rejected gate would strand them.
+   * Disposal is awaited to real completion (no timeout), so the gate can never
+   * reopen while a disposed context is still being used by native code.
+   */
+  beginUnload(dispose: () => Promise<void>): Promise<void> | null {
+    if (!this.canUnload) return null;
+
+    this._state = "unloading";
+    const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
+    this.unloadCompletion = completion;
+    void (async () => {
+      try {
+        await dispose();
+      } catch (error) {
+        console.error("Error unloading idle resources:", error);
+      } finally {
+        // A concurrent dispose() owns the terminal state; never reopen it.
+        if (this._state === "unloading") this._state = "ready";
+        this.unloadCompletion = null;
+        settle();
+      }
+    })();
+    return completion;
+  }
+
+  /**
+   * Enter the terminal "disposing" state.
+   *
+   * New sessions and operations are rejected from this moment, synchronously.
+   * Returns the promise that resolves once already-running operation leases
+   * have drained — native contexts/models must not be destroyed under an
+   * operation that still holds one — plus any idle unload already in progress.
+   *
+   * Session leases are deliberately NOT awaited: a session callback is allowed
+   * to call dispose() after its awaited operation without deadlocking itself.
+   *
+   * Returns null when this call did not start the teardown (already disposing
+   * or disposed). Concurrent callers must then await whenDisposed(), so none
+   * of them continues (e.g. closing SQLite) while the first teardown and the
+   * work it is draining are still running.
+   */
+  beginDispose(): LlamaCppDisposePlan | null {
+    if (this.isTerminal) return null;
+    this._state = "disposing";
+
+    const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
+    this.disposeCompletion = completion;
+    this.settleDisposeCompletion = settle;
+
+    if (this.operationLeases === 0) {
+      return { pendingOperations: Promise.resolve(), pendingUnload: this.unloadCompletion };
+    }
+
+    const { promise: pendingOperations, resolve: resolveOperationDrain } = Promise.withResolvers<void>();
+    this.settleOperationDrain = resolveOperationDrain;
+    return { pendingOperations, pendingUnload: this.unloadCompletion };
+  }
+
+  /**
+   * Resolves when the terminal teardown finished; immediately once disposed.
+   * This is the single completion every dispose() caller waits on.
+   */
+  whenDisposed(): Promise<void> {
+    return this.disposeCompletion ?? Promise.resolve();
+  }
+
+  /** Publish the terminal state and the shared completion for all callers. */
+  finishDispose(): void {
+    this._state = "disposed";
+    this.settleDisposeCompletion?.();
+    this.settleDisposeCompletion = null;
+  }
+}
+
+/**
+ * One lifecycle per LlamaCpp instance, keyed by instance so session helpers do
+ * not need to expose lifecycle internals on the public class.
+ */
+const llmLifecycles = new WeakMap<object, LlmResourceLifecycle>();
+
+function lifecycleFor(llm: LLM): LlmResourceLifecycle {
+  let lifecycle = llmLifecycles.get(llm);
+  if (!lifecycle) {
+    lifecycle = new LlmResourceLifecycle();
+    llmLifecycles.set(llm, lifecycle);
+  }
+  return lifecycle;
+}
+
 export class LlamaCpp implements LLM {
   private readonly _ciMode = !!process.env.CI;
   private llama: Llama | null = null;
   private embedModel: LlamaModel | null = null;
+  private embedModelPath: string | null = null;
   private embedContexts: LlamaEmbeddingContext[] = [];
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
 
   private embedModelUri: string;
+  private readonly remoteEmbedder?: RemoteEmbedder;
   private generateModelUri: string;
   private rerankModelUri: string;
+  private readonly jevReranker?: JevReranker;
   private modelCacheDir: string;
   private expandContextSize: number;
 
@@ -875,34 +1233,71 @@ export class LlamaCpp implements LLM {
   private embedModelLoadPromise: Promise<LlamaModel> | null = null;
   private generateModelLoadPromise: Promise<LlamaModel> | null = null;
   private rerankModelLoadPromise: Promise<LlamaModel> | null = null;
+  private rerankContextsCreatePromise: Promise<Awaited<ReturnType<LlamaModel["createRankingContext"]>>[]> | null = null;
+  // Guard against concurrent ensureLlama() calls creating duplicate Llama
+  // instances. Without this, two concurrent callers each build their own
+  // runtime and the last write to this.llama wins, leaving models/grammars
+  // bound to different Llama instances ("different Llama instance" errors).
+  private llamaLoadPromise: Promise<Llama> | null = null;
 
   // Inactivity timer for auto-unloading models
   private inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   private inactivityTimeoutMs: number;
   private disposeModelsOnInactivity: boolean;
 
-  // Track disposal state to prevent double-dispose
-  private disposed = false;
-
+  /**
+   * Guards every resource borrow and disposal for this instance. Shared with
+   * sessions opened through withLLMSession/withLLMSessionForLlm, and with the
+   * inactivity timer, so all of them agree on one lifecycle.
+   */
+  private readonly lifecycle: LlmResourceLifecycle;
 
   constructor(config: LlamaCppConfig = {}) {
-    // STRUCTURAL INVARIANT: the launcher (bin/qmd) sets GGML_METAL_NO_RESIDENCY=1
-    // on darwin BEFORE the native binding loads, which prevents the libggml-metal
-    // static destructor assertion at process exit (ggml-org/llama.cpp#22593).
+    // STRUCTURAL INVARIANT: the launcher (bin/qmd) and the Nix flake wrapper
+    // set GGML_METAL_NO_RESIDENCY=1 on darwin BEFORE the native binding loads,
+    // which prevents the libggml-metal static destructor assertion at process
+    // exit (ggml-org/llama.cpp#22593). Nix installs skip bin/qmd (#723).
     // See isDarwinMetalMitigationActive() for the runtime check exposed to
     // diagnostics. No constructor-time guard installation is needed.
 
+    this.lifecycle = new LlmResourceLifecycle();
+    llmLifecycles.set(this, this.lifecycle);
+
     this.embedModelUri = resolveEmbedModel({ embed: config.embedModel });
+    if (isRemoteEmbedModel(this.embedModelUri)) {
+      this.remoteEmbedder = new RemoteEmbedder(this.embedModelUri, config.embedOptions);
+    } else if (config.embedOptions !== undefined) {
+      throw new Error("embedOptions requires a remote embedding URI");
+    }
     this.generateModelUri = resolveGenerateModel({ generate: config.generateModel });
     this.rerankModelUri = resolveRerankModel({ rerank: config.rerankModel });
+    if (isJevModel(this.rerankModelUri)) {
+      this.jevReranker = new JevReranker(this.rerankModelUri, config.rerankOptions);
+    } else if (config.rerankOptions !== undefined) {
+      throw new Error("rerankOptions requires a typesafe: rerank model");
+    }
     this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
     this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.disposeModelsOnInactivity = config.disposeModelsOnInactivity ?? false;
   }
 
+  /** Current resource lifecycle state (diagnostics and lifecycle tests). */
+  get lifecycleState(): LlamaCppLifecycleState {
+    return this.lifecycle.state;
+  }
+
   get embedModelName(): string {
-    return this.embedModelUri;
+    return this.remoteEmbedder?.modelName ?? this.embedModelUri;
+  }
+
+  private async embedRemote(texts: string[], options: EmbedOptions): Promise<EmbeddingResult[]> {
+    if (this.lifecycle.isTerminal) throw new Error("LLM has been disposed");
+    if (options.model !== undefined && options.model !== this.embedModelName) {
+      throw new Error("Remote embedding model override does not match configured space");
+    }
+    const vectors = await this.remoteEmbedder!.embedBatch(texts, options.signal);
+    return vectors.map(embedding => ({ embedding, model: this.embedModelName }));
   }
 
   get generateModelName(): string {
@@ -914,38 +1309,46 @@ export class LlamaCpp implements LLM {
   }
 
   get rerankModelName(): string {
-    return this.rerankModelUri;
+    return this.jevReranker?.modelName ?? this.rerankModelUri;
   }
 
   /**
    * Reset the inactivity timer. Called after each model operation.
-   * When timer fires, models are unloaded to free memory (if no active sessions).
+   *
+   * The timer only unloads when THIS instance's lifecycle reports no leased
+   * work (sessions and in-flight operations), so a session opened through
+   * withLLMSessionForLlm is as visible as one opened on the default instance.
    */
   private touchActivity(): void {
-    // Clear existing timer
     if (this.inactivityTimer) {
       clearTimeout(this.inactivityTimer);
       this.inactivityTimer = null;
     }
 
+    // A transition owns the resources: do not arm a second unload from under it.
+    if (this.lifecycle.state !== "ready") return;
+
     // Only set timer if we have disposable contexts and timeout is enabled
     if (this.inactivityTimeoutMs > 0 && this.hasLoadedContexts()) {
-      this.inactivityTimer = setTimeout(() => {
-        // Check if session manager allows unloading
-        // canUnloadLLM is defined later in this file - it checks the session manager
-        // We use dynamic import pattern to avoid circular dependency issues
-        if (typeof canUnloadLLM === 'function' && !canUnloadLLM()) {
-          // Active sessions/operations - reschedule timer
-          this.touchActivity();
-          return;
-        }
-        this.unloadIdleResources().catch(err => {
-          console.error("Error unloading idle resources:", err);
-        });
-      }, this.inactivityTimeoutMs);
+      this.inactivityTimer = setTimeout(() => this.handleInactivityTimeout(), this.inactivityTimeoutMs);
       // Don't keep process alive just for this timer
       this.inactivityTimer.unref();
     }
+  }
+
+  /**
+   * Inactivity timer callback: unload when nothing is leased, otherwise look
+   * again after another idle window.
+   *
+   * Kept as a named method so lifecycle tests can exercise the exact decision
+   * the timer makes without depending on platform timer APIs.
+   */
+  private handleInactivityTimeout(): void {
+    this.inactivityTimer = null;
+    if (this.startIdleUnload()) return;
+    // Work is still leased (session or in-flight operation): the resources
+    // were not idle, so look again after another full idle window.
+    this.touchActivity();
   }
 
   /**
@@ -956,38 +1359,78 @@ export class LlamaCpp implements LLM {
   }
 
   /**
-   * Unload idle resources but keep the instance alive for future use.
+   * Begin an idle unload when the lifecycle permits it.
    *
-   * By default, this disposes contexts (and their dependent sequences), while keeping models loaded.
-   * This matches the intended lifecycle: model → context → sequence, where contexts are per-session.
+   * Returns the completion promise, or null when work is still leased (or a
+   * transition owns the resources). The transition into "unloading" happens
+   * synchronously, so no caller can borrow a pooled context between the
+   * decision and the disposal.
    */
-  async unloadIdleResources(): Promise<void> {
-    // Don't unload if already disposed
-    if (this.disposed) {
-      return;
-    }
-
-    // Clear timer
+  private startIdleUnload(): Promise<void> | null {
     if (this.inactivityTimer) {
       clearTimeout(this.inactivityTimer);
       this.inactivityTimer = null;
     }
+    return this.lifecycle.beginUnload(() => this.disposeIdleResources());
+  }
 
-    // Dispose contexts first
-    for (const ctx of this.embedContexts) {
-      await ctx.dispose();
-    }
+  /**
+   * Unload idle resources but keep the instance alive for future use.
+   *
+   * By default, this disposes contexts (and their dependent sequences), while keeping models loaded.
+   * This matches the intended lifecycle: model → context → sequence, where contexts are per-session.
+   *
+   * Declines (and resolves) when sessions or operations are leased, or while
+   * another transition already owns the resources: a borrowed context must
+   * never be disposed underneath its user.
+   */
+  async unloadIdleResources(): Promise<void> {
+    const unload = this.startIdleUnload();
+    if (unload) await unload;
+  }
+
+  /**
+   * Detach the current context pools from the instance.
+   *
+   * Nothing can borrow what ensureEmbedContexts()/ensureRerankContexts() no
+   * longer publish, which is what makes the awaits in the disposers safe.
+   */
+  private drainContextPools(): {
+    embed: LlamaEmbeddingContext[];
+    rerank: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[];
+  } {
+    const embed = this.embedContexts;
+    const rerank = this.rerankContexts;
     this.embedContexts = [];
-    for (const ctx of this.rerankContexts) {
+    this.rerankContexts = [];
+    return { embed, rerank };
+  }
+
+  /**
+   * Dispose what an idle unload owns.
+   *
+   * Disposal is awaited to real completion, deliberately without a timeout:
+   * admission reopens only once the contexts (and, when opted in, models) are
+   * actually gone. Letting a timed-out dispose keep running while admission
+   * resumes would allow a fresh borrow to overlap it, or a model teardown to
+   * overlap its context's disposal. This matches the pre-existing idle path.
+   */
+  private async disposeIdleResources(): Promise<void> {
+    const { embed, rerank } = this.drainContextPools();
+
+    for (const ctx of embed) {
       await ctx.dispose();
     }
-    this.rerankContexts = [];
+    for (const ctx of rerank) {
+      await ctx.dispose();
+    }
 
     // Optionally dispose models too (opt-in)
     if (this.disposeModelsOnInactivity) {
       if (this.embedModel) {
         await this.embedModel.dispose();
         this.embedModel = null;
+        this.embedModelPath = null;
       }
       if (this.generateModel) {
         await this.generateModel.dispose();
@@ -1001,9 +1444,26 @@ export class LlamaCpp implements LLM {
       this.embedModelLoadPromise = null;
       this.generateModelLoadPromise = null;
       this.rerankModelLoadPromise = null;
+      this.rerankContextsCreatePromise = null;
     }
 
     // Note: We keep llama instance alive - it's lightweight
+  }
+
+  /**
+   * Run a model/context operation under an operation lease.
+   *
+   * The lease keeps an idle unload from starting mid-operation, and admission
+   * parks while an idle unload is already disposing resources instead of
+   * borrowing a context that is about to be (or is being) disposed.
+   */
+  private async withOperationLease<T>(fn: () => Promise<T>): Promise<T> {
+    await this.lifecycle.acquireOperationLease();
+    try {
+      return await fn();
+    } finally {
+      this.lifecycle.releaseOperationLease();
+    }
   }
 
   /**
@@ -1019,11 +1479,28 @@ export class LlamaCpp implements LLM {
    * Initialize the llama instance (lazy)
    */
   private async ensureLlama(allowBuild = true): Promise<Llama> {
+    if (this.llama) {
+      return this.llama;
+    }
+    if (this.llamaLoadPromise) {
+      return await this.llamaLoadPromise;
+    }
+    this.llamaLoadPromise = this.loadLlamaRuntime(allowBuild);
+    try {
+      return await this.llamaLoadPromise;
+    } finally {
+      this.llamaLoadPromise = null;
+    }
+  }
+
+  private async loadLlamaRuntime(allowBuild = true): Promise<Llama> {
     if (!this.llama) {
       const gpuMode = resolveLlamaGpuMode();
+      // Skip source build when install dir is read-only (e.g. NixOS store).
+      const canBuild = allowBuild && canWriteLlamaDir();
 
       const { getLlama, getLlamaGpuTypes, LlamaLogLevel } = await loadNodeLlamaCpp();
-      const loadLlama = async (gpu: LlamaGpuMode, sourceBuildAllowed = allowBuild, buildOverride?: "auto" | "never") =>
+      const loadLlama = async (gpu: LlamaGpuMode, sourceBuildAllowed = canBuild, buildOverride?: "auto" | "never") =>
         await withNativeStdoutRedirectedToStderr(() => getLlama({
           // Prefer packaged prebuilt bindings before compiling llama.cpp locally.
           // node-llama-cpp documents gpu:"auto" as the best default: Metal on
@@ -1132,7 +1609,7 @@ export class LlamaCpp implements LLM {
     this.ensureModelCacheDir();
     // resolveModelFile handles HF URIs and downloads to the cache dir
     const { resolveModelFile } = await loadNodeLlamaCpp();
-    const modelPath = await resolveModelFile(modelUri, this.modelCacheDir);
+    const modelPath = await resolveModelFile(modelUri, resolveModelFileArgs(this.modelCacheDir));
     validateGgufFile(modelPath, modelUri);
     return modelPath;
   }
@@ -1153,6 +1630,7 @@ export class LlamaCpp implements LLM {
       const modelPath = await this.resolveModel(this.embedModelUri);
       const model = await llama.loadModel(this.modelLoadOptions(modelPath));
       this.embedModel = model;
+      this.embedModelPath = modelPath;
       // Model loading counts as activity - ping to keep alive
       this.touchActivity();
       return model;
@@ -1174,15 +1652,14 @@ export class LlamaCpp implements LLM {
    *      true parallelism (each context runs on its own cores). Use at most
    *      half the math cores, with at least 4 threads per context.
    */
-  private async computeParallelism(perContextMB: number): Promise<number> {
+  private async computeParallelism(perContextMB: number, reserveMB = 0): Promise<number> {
     const llama = await this.ensureLlama();
 
     if (!this.isCpuOffloadForced() && llama.gpu) {
       try {
         const vram = await llama.getVramState();
         const freeMB = vram.free / (1024 * 1024);
-        const maxByVram = Math.floor((freeMB * 0.25) / perContextMB);
-        const computed = Math.max(1, Math.min(8, maxByVram));
+        const computed = computeGpuContextPoolSize({ freeMB, perContextMB, reserveMB });
         return resolveSafeParallelism({ gpu: llama.gpu, computed });
       } catch {
         return resolveSafeParallelism({ gpu: llama.gpu, computed: 2 });
@@ -1225,13 +1702,28 @@ export class LlamaCpp implements LLM {
 
     this.embedContextsCreatePromise = (async () => {
       const model = await this.ensureEmbedModel();
-      // Embed contexts are ~143 MB each (nomic-embed 2048 ctx)
-      const n = await this.computeParallelism(150);
+      // Per-context cost depends on the loaded GGUF. The old hardcoded 150 MB
+      // figure was measured for nomic-embed; Qwen3-Embedding-0.6B is ~1190 MB
+      // and opening 8 of those exhausted VRAM so the reranker could not load (#799).
+      let perContextMB = BASELINE_EMBED_CONTEXT_MB;
+      if (this.embedModelPath) {
+        try {
+          perContextMB = estimateEmbedContextMB({
+            modelBytes: statSync(this.embedModelPath).size,
+            contextSize: LlamaCpp.EMBED_CONTEXT_SIZE,
+          });
+        } catch {
+          // Keep the baseline if the file cannot be stat'd.
+        }
+      }
+      const n = await this.computeParallelism(perContextMB, EMBED_POOL_RERANK_RESERVE_MB);
       const threads = await this.threadsPerContext(n);
       for (let i = 0; i < n; i++) {
         try {
           this.embedContexts.push(await model.createEmbeddingContext({
             contextSize: LlamaCpp.EMBED_CONTEXT_SIZE,
+            // Pooled embeddings need the full sequence in one evaluation batch.
+            batchSize: LlamaCpp.EMBED_CONTEXT_SIZE,
             ...(threads > 0 ? { threads } : {}),
           }));
         } catch {
@@ -1320,10 +1812,8 @@ export class LlamaCpp implements LLM {
    * Load rerank contexts (lazy). Creates multiple contexts for parallel ranking.
    * Each context has its own sequence, so they can evaluate independently.
    *
-   * Tuning choices:
-   * - contextSize 1024: reranking chunks are ~800 tokens max, 1024 is plenty
-   * - flashAttention: ~20% less VRAM per context (568 vs 711 MB)
-   * - Combined: drops from 11.6 GB (auto, no flash) to 568 MB per context (20×)
+   * VRAM per context is governed by contextSize alone —
+   * LlamaRankingContextOptions has no flashAttention option.
    */
   // Qwen3 reranker template adds ~200 tokens overhead (system prompt, tags, etc.)
   // Default 2048 was too small for longer documents (e.g. session transcripts,
@@ -1339,9 +1829,21 @@ export class LlamaCpp implements LLM {
 
   private static readonly EMBED_CONTEXT_SIZE: number = resolveEmbedContextSize();
   private async ensureRerankContexts(): Promise<Awaited<ReturnType<LlamaModel["createRankingContext"]>>[]> {
-    if (this.rerankContexts.length === 0) {
+    if (this.rerankContexts.length > 0) {
+      this.touchActivity();
+      return this.rerankContexts;
+    }
+
+    if (this.rerankContextsCreatePromise) {
+      return await this.rerankContextsCreatePromise;
+    }
+
+    // Same mutex as ensureEmbedContexts: two overlapping query/rerank calls on a
+    // cold MCP server both saw length === 0, both created ranking contexts, and
+    // the inactivity timer disposed the loser → "Object is disposed" (#682).
+    this.rerankContextsCreatePromise = (async () => {
+      this.touchActivity();
       const model = await this.ensureRerankModel();
-      // ~960 MB per context with flash attention at contextSize 2048
       const n = Math.min(await this.computeParallelism(1000), 4);
       const threads = await this.threadsPerContext(n);
       for (let i = 0; i < n; i++) {
@@ -1350,24 +1852,32 @@ export class LlamaCpp implements LLM {
             contextSize: LlamaCpp.RERANK_CONTEXT_SIZE,
             ...(threads > 0 ? { threads } : {}),
           }));
-        } catch {
+        } catch (error) {
           if (this.rerankContexts.length === 0) {
-            // Flash attention might not be supported — retry without it
-            try {
-              this.rerankContexts.push(await model.createRankingContext({
-                contextSize: LlamaCpp.RERANK_CONTEXT_SIZE,
-                ...(threads > 0 ? { threads } : {}),
-              }));
-            } catch {
-              throw new Error("Failed to create any rerank context");
-            }
+            // Surface the underlying failure (e.g. out of VRAM). A previous
+            // "retry without flash attention" path was dead: ranking contexts
+            // never accepted that option, so the retry repeated identical
+            // arguments and the real error was discarded.
+            const detail = error instanceof Error ? error.message : String(error);
+            console.warn(
+              `Reranker unavailable — skipping reranking (${detail}). ` +
+              "Use --no-rerank to silence this warning.",
+            );
+            return [];
           }
+          // At least one context exists — continue with reduced parallelism.
           break;
         }
       }
+      this.touchActivity();
+      return this.rerankContexts;
+    })();
+
+    try {
+      return await this.rerankContextsCreatePromise;
+    } finally {
+      this.rerankContextsCreatePromise = null;
     }
-    this.touchActivity();
-    return this.rerankContexts;
   }
 
   // ==========================================================================
@@ -1379,11 +1889,13 @@ export class LlamaCpp implements LLM {
    * Returns tokenizer tokens (opaque type from node-llama-cpp)
    */
   async tokenize(text: string): Promise<readonly LlamaToken[]> {
-    await this.ensureEmbedContext();  // Ensure model is loaded
-    if (!this.embedModel) {
-      throw new Error("Embed model not loaded");
-    }
-    return this.embedModel.tokenize(text);
+    return this.withOperationLease(async () => {
+      await this.ensureEmbedContext();  // Ensure model is loaded
+      if (!this.embedModel) {
+        throw new Error("Embed model not loaded");
+      }
+      return this.embedModel.tokenize(text);
+    });
   }
 
   /**
@@ -1398,11 +1910,13 @@ export class LlamaCpp implements LLM {
    * Detokenize token IDs back to text
    */
   async detokenize(tokens: readonly LlamaToken[]): Promise<string> {
-    await this.ensureEmbedContext();
-    if (!this.embedModel) {
-      throw new Error("Embed model not loaded");
-    }
-    return this.embedModel.detokenize(tokens);
+    return this.withOperationLease(async () => {
+      await this.ensureEmbedContext();
+      if (!this.embedModel) {
+        throw new Error("Embed model not loaded");
+      }
+      return this.embedModel.detokenize(tokens);
+    });
   }
 
   // ==========================================================================
@@ -1442,28 +1956,36 @@ export class LlamaCpp implements LLM {
   }
 
   async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
-    // Ping activity at start to keep models alive during this operation
-    this.touchActivity();
-
-    try {
-      const context = await this.ensureEmbedContext();
-
-      // Guard: truncate text that exceeds model context window to prevent GGML crash
-      const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
-      if (truncated) {
-        console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
-      }
-
-      const embedding = await context.getEmbeddingFor(safeText);
-
-      return {
-        embedding: Array.from(embedding.vector),
-        model: options.model ?? this.embedModelUri,
-      };
-    } catch (error) {
-      console.error("Embedding error:", error);
-      return null;
+    // Remote embedding is an in-flight operation too: dispose()/close must not
+    // proceed while the HTTP request and its result mapping are pending.
+    if (this.remoteEmbedder) {
+      return this.withOperationLease(async () => (await this.embedRemote([text], options))[0]!);
     }
+
+    return this.withOperationLease(async () => {
+      // Ping activity at start to keep models alive during this operation
+      this.touchActivity();
+
+      try {
+        const context = await this.ensureEmbedContext();
+
+        // Guard: truncate text that exceeds model context window to prevent GGML crash
+        const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+        if (truncated) {
+          console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
+        }
+
+        const embedding = await context.getEmbeddingFor(safeText);
+
+        return {
+          embedding: Array.from(embedding.vector),
+          model: options.model ?? this.embedModelUri,
+        };
+      } catch (error) {
+        console.error("Embedding error:", error);
+        return null;
+      }
+    });
   }
 
   /**
@@ -1471,11 +1993,23 @@ export class LlamaCpp implements LLM {
    * Uses Promise.all for parallel embedding - node-llama-cpp handles batching internally
    */
   async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
+    if (this.remoteEmbedder) return this.withOperationLease(() => this.embedRemote(texts, options));
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    if (texts.length === 0) return [];
+
+    return this.withOperationLease(() => this.embedBatchOnContexts(texts, options));
+  }
+
+  /**
+   * Body of embedBatch, run under an operation lease: the pooled contexts it
+   * borrows cannot be disposed by an idle unload until it returns.
+   */
+  private async embedBatchOnContexts(
+    texts: string[],
+    options: EmbedOptions
+  ): Promise<(EmbeddingResult | null)[]> {
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
-
-    if (texts.length === 0) return [];
 
     try {
       const contexts = await this.ensureEmbedContexts();
@@ -1539,6 +2073,11 @@ export class LlamaCpp implements LLM {
 
   async generate(prompt: string, options: GenerateOptions = {}): Promise<GenerateResult | null> {
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    return this.withOperationLease(() => this.generateOnContext(prompt, options));
+  }
+
+  /** Body of generate(), run under an operation lease. */
+  private async generateOnContext(prompt: string, options: GenerateOptions): Promise<GenerateResult | null> {
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -1574,12 +2113,15 @@ export class LlamaCpp implements LLM {
         done: true,
       };
     } finally {
-      // Dispose context (which disposes dependent sequences/sessions per lifecycle rules)
-      await context.dispose();
+      // Sequence dispose is async as of node-llama-cpp 3.20; await it before the parent context.
+      await disposeSequenceThenContext(sequence, context);
     }
   }
 
   async modelExists(modelUri: string): Promise<ModelInfo> {
+    if (isRemoteEmbedModel(modelUri) || modelUri.startsWith("remote-openai:") || isJevModel(modelUri) || modelUri.startsWith("remote-typesafe:")) {
+      return { name: modelUri, exists: false }; // configured, not a verified local model
+    }
     // For HuggingFace URIs, we assume they exist
     // For local paths, check if file exists
     if (modelUri.startsWith("hf:")) {
@@ -1601,6 +2143,14 @@ export class LlamaCpp implements LLM {
   async expandQuery(query: string, options: LLMExpandQueryOptions = {}): Promise<Queryable[]> {
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     options.onModelUsed?.(this.expandModelName);
+    return this.withOperationLease(() => this.expandQueryOnContext(query, options));
+  }
+
+  /** Body of expandQuery(), run under an operation lease. */
+  private async expandQueryOnContext(
+    query: string,
+    options: LLMExpandQueryOptions
+  ): Promise<Queryable[]> {
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -1610,29 +2160,36 @@ export class LlamaCpp implements LLM {
     const includeLexical = options.includeLexical ?? true;
     const context = options.context;
 
-    const grammar = await llama.createGrammar({
-      grammar: `
+    // The expansion prompt consumes ONLY the query text. Caller intent is
+    // free-form meta-language that the expansion model reproduced verbatim as
+    // lex/vec sub-queries — degenerate terms that match nothing. Intent still
+    // shapes retrieval where it belongs: the reranker query prefix and
+    // keyword-based chunk/snippet selection.
+    const prompt = `/no_think Expand this search query: ${query}`;
+
+    // Set up inside the try so any failure (grammar creation, context
+    // allocation/VRAM, session prompt) falls back to the original query
+    // instead of propagating and failing the caller's operation.
+    let genContext: Awaited<ReturnType<LlamaModel["createContext"]>> | undefined;
+    let sequence: { dispose: () => void | Promise<void> } | undefined;
+    try {
+      const grammar = await llama.createGrammar({
+        grammar: `
         root ::= line+
         line ::= type ": " content "\\n"
         type ::= "lex" | "vec" | "hyde"
         content ::= [^\\n]+
       `
-    });
+      });
 
-    const intent = options.intent;
-    const prompt = intent
-      ? `/no_think Expand this search query: ${query}\nQuery intent: ${intent}`
-      : `/no_think Expand this search query: ${query}`;
+      // Create a bounded context for expansion to prevent large default VRAM allocations.
+      genContext = await this.generateModel!.createContext({
+        contextSize: this.expandContextSize,
+      });
+      sequence = genContext.getSequence();
+      const { LlamaChatSession } = await loadNodeLlamaCpp();
+      const session = new LlamaChatSession({ contextSequence: sequence });
 
-    // Create a bounded context for expansion to prevent large default VRAM allocations.
-    const genContext = await this.generateModel!.createContext({
-      contextSize: this.expandContextSize,
-    });
-    const sequence = genContext.getSequence();
-    const { LlamaChatSession } = await loadNodeLlamaCpp();
-    const session = new LlamaChatSession({ contextSequence: sequence });
-
-    try {
       // Qwen3 recommended settings for non-thinking mode:
       // temp=0.7, topP=0.8, topK=20, presence_penalty for repetition
       // DO NOT use greedy decoding (temp=0) - causes infinite loops
@@ -1685,7 +2242,7 @@ export class LlamaCpp implements LLM {
       if (includeLexical) fallback.unshift({ type: 'lex', text: query });
       return fallback;
     } finally {
-      await genContext.dispose();
+      if (genContext) await disposeSequenceThenContext(sequence, genContext);
     }
   }
 
@@ -1700,11 +2257,33 @@ export class LlamaCpp implements LLM {
     documents: RerankDocument[],
     options: RerankOptions = {}
   ): Promise<RerankResult> {
+    const jevReranker = this.jevReranker;
+    if (jevReranker) {
+      // Same lease discipline as the local path: the pending HTTP request and
+      // its result mapping must finish before dispose() tears anything down.
+      return this.withOperationLease(async () => {
+        if (options.model !== undefined && options.model !== this.rerankModelName) {
+          throw new Error("TypeSafe rerank model override does not match configured identity");
+        }
+        return jevReranker.rerank(query, documents, options.signal);
+      });
+    }
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    return this.withOperationLease(() => this.rerankOnContexts(query, documents));
+  }
+
+  /** Body of rerank(), run under an operation lease. */
+  private async rerankOnContexts(query: string, documents: RerankDocument[]): Promise<RerankResult> {
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
-
     const contexts = await this.ensureRerankContexts();
+
+    if (contexts.length === 0) {
+      return {
+        results: documents.map((d, index) => ({ ...d, score: 0.5, index })),
+        model: "fallback",
+      };
+    }
     const model = await this.ensureRerankModel();
 
     // Truncate documents that would exceed the rerank context size.
@@ -1801,55 +2380,106 @@ export class LlamaCpp implements LLM {
     vram?: { total: number; used: number; free: number };
     cpuCores: number;
   }> {
-    const llama = await this.ensureLlama(options.allowBuild ?? true);
-    const cpuForced = this.isCpuOffloadForced();
-    const gpuDevices = cpuForced ? [] : await llama.getGpuDeviceNames();
-    let vram: { total: number; used: number; free: number } | undefined;
-    if (!cpuForced && llama.gpu) {
-      try {
-        const state = await llama.getVramState();
-        vram = { total: state.total, used: state.used, free: state.free };
-      } catch { /* no vram info */ }
-    }
-    return {
-      gpu: cpuForced ? false : llama.gpu,
-      gpuOffloading: !cpuForced && llama.supportsGpuOffloading,
-      gpuDevices,
-      vram,
-      cpuCores: llama.cpuMathCores,
-    };
+    return this.withOperationLease(async () => {
+      const llama = await this.ensureLlama(options.allowBuild ?? true);
+      const cpuForced = this.isCpuOffloadForced();
+      const gpuDevices = cpuForced ? [] : await llama.getGpuDeviceNames();
+      let vram: { total: number; used: number; free: number } | undefined;
+      if (!cpuForced && llama.gpu) {
+        try {
+          const state = await llama.getVramState();
+          vram = { total: state.total, used: state.used, free: state.free };
+        } catch { /* no vram info */ }
+      }
+      return {
+        gpu: cpuForced ? false : llama.gpu,
+        gpuOffloading: !cpuForced && llama.supportsGpuOffloading,
+        gpuDevices,
+        vram,
+        cpuCores: llama.cpuMathCores,
+      };
+    });
   }
 
+  /**
+   * Terminate the instance.
+   *
+   * The terminal transition is synchronous and rejects new sessions and
+   * operations. Already-running operations and any idle unload already in
+   * progress are then awaited to ACTUAL completion before their contexts and
+   * models are destroyed, so no native object is torn down while it is still
+   * in use. Resource safety wins over bounded close: a stuck operation or
+   * native disposal can therefore delay termination indefinitely.
+   *
+   * Session leases are deliberately NOT awaited: a session callback may call
+   * dispose() after its awaited operation and must not deadlock itself.
+   *
+   * Concurrent callers share one teardown: the first performs it, every other
+   * caller awaits the same completion, so none of them continues (for example
+   * to close SQLite) while resources are still being drained. Calls after
+   * "disposed" resolve immediately.
+   */
   async dispose(): Promise<void> {
-    // Prevent double-dispose
-    if (this.disposed) {
+    // Terminal transition is synchronous: new sessions/operations are rejected
+    // instead of borrowing resources that are about to be destroyed, and
+    // callers parked on an idle unload wake up to the terminal state.
+    const terminal = this.lifecycle.beginDispose();
+    if (!terminal) {
+      // Another caller owns the teardown. Await the SAME completion instead of
+      // returning early: a second dispose() (e.g. createStore().close()) must
+      // not proceed — closing SQLite, say — while that teardown is still
+      // draining an in-flight search. Calls after "disposed" resolve at once.
+      await this.lifecycle.whenDisposed();
       return;
     }
-    this.disposed = true;
 
+    try {
+      await this.teardownResources(terminal);
+    } finally {
+      // Always publish completion so concurrent/late callers cannot hang.
+      this.lifecycle.finishDispose();
+    }
+  }
+
+  /**
+   * Dispose every native resource in dependency order (terminal path only).
+   * The caller owns the lifecycle transition and publishes its completion.
+   */
+  private async teardownResources(terminal: LlamaCppDisposePlan): Promise<void> {
     // Clear inactivity timer
     if (this.inactivityTimer) {
       clearTimeout(this.inactivityTimer);
       this.inactivityTimer = null;
     }
 
+    // Operations that were already running may still be holding contexts and
+    // models; destroying those underneath the operation is what produced the
+    // dispose-vs-operation race (SDK close during a search). New operations
+    // are rejected, so this drains monotonically and is awaited to completion.
+    await terminal.pendingOperations;
+
+    // An idle unload that already detached its resources owns their disposal.
+    // Await it to completion too: timing out here would let this routine
+    // dispose a context/model while the unload is still disposing a related
+    // one, or while a parked caller is about to borrow a fresh context.
+    if (terminal.pendingUnload) await terminal.pendingUnload;
+
     // Explicitly dispose in dependency order: contexts first, then models, then llama.
     // Relying only on llama.dispose() leaves Metal resource sets alive until process
     // finalization on Apple Silicon, where ggml_metal_device_free can abort after
     // otherwise-successful CLI output (#368).
-    for (const ctx of this.embedContexts) {
+    const { embed, rerank } = this.drainContextPools();
+    for (const ctx of embed) {
       await disposeWithTimeout("embedding context", () => ctx.dispose());
     }
-    this.embedContexts = [];
-
-    for (const ctx of this.rerankContexts) {
+    for (const ctx of rerank) {
       await disposeWithTimeout("rerank context", () => ctx.dispose());
     }
-    this.rerankContexts = [];
 
     if (this.embedModel) {
       await disposeWithTimeout("embedding model", () => this.embedModel!.dispose());
       this.embedModel = null;
+      this.embedModelPath = null;
     }
     if (this.generateModel) {
       await disposeWithTimeout("generation model", () => this.generateModel!.dispose());
@@ -1870,62 +2500,14 @@ export class LlamaCpp implements LLM {
     this.embedContextsCreatePromise = null;
     this.generateModelLoadPromise = null;
     this.rerankModelLoadPromise = null;
+    this.rerankContextsCreatePromise = null;
+    this.llamaLoadPromise = null;
   }
 }
 
 // =============================================================================
 // Session Management Layer
 // =============================================================================
-
-/**
- * Manages LLM session lifecycle with reference counting.
- * Coordinates with LlamaCpp idle timeout to prevent disposal during active sessions.
- */
-class LLMSessionManager {
-  private llm: LLM;
-  private _activeSessionCount = 0;
-  private _inFlightOperations = 0;
-
-  constructor(llm: LLM) {
-    this.llm = llm;
-  }
-
-  get activeSessionCount(): number {
-    return this._activeSessionCount;
-  }
-
-  get inFlightOperations(): number {
-    return this._inFlightOperations;
-  }
-
-  /**
-   * Returns true only when both session count and in-flight operations are 0.
-   * Used by LlamaCpp to determine if idle unload is safe.
-   */
-  canUnload(): boolean {
-    return this._activeSessionCount === 0 && this._inFlightOperations === 0;
-  }
-
-  acquire(): void {
-    this._activeSessionCount++;
-  }
-
-  release(): void {
-    this._activeSessionCount = Math.max(0, this._activeSessionCount - 1);
-  }
-
-  operationStart(): void {
-    this._inFlightOperations++;
-  }
-
-  operationEnd(): void {
-    this._inFlightOperations = Math.max(0, this._inFlightOperations - 1);
-  }
-
-  getLLM(): LLM {
-    return this.llm;
-  }
-}
 
 /**
  * Error thrown when an operation is attempted on a released or aborted session.
@@ -1940,16 +2522,23 @@ export class SessionReleasedError extends Error {
 /**
  * Scoped LLM session with automatic lifecycle management.
  * Wraps LlamaCpp methods with operation tracking and abort handling.
+ *
+ * The session lease is taken through the instance's lifecycle rather than a
+ * per-call counter, so the instance's own inactivity timer sees every open
+ * session — including one opened with withLLMSessionForLlm — and declines to
+ * unload while the lease is held.
  */
 class LLMSession implements ILLMSession {
-  private manager: LLMSessionManager;
+  private llm: LLM;
+  private lifecycle: LlmResourceLifecycle;
   private released = false;
   private abortController: AbortController;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private name: string;
 
-  constructor(manager: LLMSessionManager, options: LLMSessionOptions = {}) {
-    this.manager = manager;
+  private constructor(llm: LLM, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
+    this.llm = llm;
+    this.lifecycle = lifecycle;
     this.name = options.name || "unnamed";
     this.abortController = new AbortController();
 
@@ -1972,9 +2561,24 @@ class LLMSession implements ILLMSession {
       }, maxDuration);
       this.maxDurationTimer.unref(); // Don't keep process alive
     }
+  }
 
-    // Acquire session lease
-    this.manager.acquire();
+  /**
+   * Open a session against `llm`.
+   *
+   * Parks while an idle unload is disposing resources, so a lease is only ever
+   * granted on a ready instance, and rejects once the instance terminates.
+   */
+  static async open(llm: LLM, options: LLMSessionOptions = {}): Promise<LLMSession> {
+    const lifecycle = lifecycleFor(llm);
+    await lifecycle.acquireSessionLease();
+    try {
+      return new LLMSession(llm, lifecycle, options);
+    } catch (error) {
+      // Never leak the lease if wiring the abort timer throws.
+      lifecycle.releaseSessionLease();
+      throw error;
+    }
   }
 
   get isValid(): boolean {
@@ -1986,7 +2590,7 @@ class LLMSession implements ILLMSession {
   }
 
   /**
-   * Release the session and decrement ref count.
+   * Release the session and its lease.
    * Called automatically by withLLMSession when the callback completes.
    */
   release(): void {
@@ -1999,18 +2603,22 @@ class LLMSession implements ILLMSession {
     }
 
     this.abortController.abort(new Error("Session released"));
-    this.manager.release();
+    this.lifecycle.releaseSessionLease();
   }
 
   /**
    * Wrap an operation with tracking and abort checking.
+   *
+   * The operation lease is taken after the abort check and released in the
+   * finally block, so a throwing or aborting operation cannot leak it and
+   * strand the idle unload.
    */
   private async withOperation<T>(fn: () => Promise<T>): Promise<T> {
     if (!this.isValid) {
       throw new SessionReleasedError();
     }
 
-    this.manager.operationStart();
+    await this.lifecycle.acquireOperationLease();
     try {
       // Check abort before starting
       if (this.abortController.signal.aborted) {
@@ -2020,23 +2628,27 @@ class LLMSession implements ILLMSession {
       }
       return await fn();
     } finally {
-      this.manager.operationEnd();
+      this.lifecycle.releaseOperationLease();
     }
   }
 
+  private operationSignal(caller?: AbortSignal): AbortSignal {
+    return caller ? AbortSignal.any([this.signal, caller]) : this.signal;
+  }
+
   async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
-    return this.withOperation(() => this.manager.getLLM().embed(text, options));
+    return this.withOperation(() => this.llm.embed(text, { ...options, signal: this.operationSignal(options?.signal) }));
   }
 
   async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
-    return this.withOperation(() => this.manager.getLLM().embedBatch(texts, options));
+    return this.withOperation(() => this.llm.embedBatch(texts, { ...options, signal: this.operationSignal(options?.signal) }));
   }
 
   async expandQuery(
     query: string,
-    options?: LLMExpandQueryOptions
+    options?: { context?: string; includeLexical?: boolean }
   ): Promise<Queryable[]> {
-    return this.withOperation(() => this.manager.getLLM().expandQuery(query, options));
+    return this.withOperation(() => this.llm.expandQuery(query, options));
   }
 
   async rerank(
@@ -2044,22 +2656,25 @@ class LLMSession implements ILLMSession {
     documents: RerankDocument[],
     options?: RerankOptions
   ): Promise<RerankResult> {
-    return this.withOperation(() => this.manager.getLLM().rerank(query, documents, options));
+    return this.withOperation(() => this.llm.rerank(query, documents, { ...options, signal: this.operationSignal(options?.signal) }));
   }
 }
 
-// Session manager for the default LLM instance
-let defaultSessionManager: LLMSessionManager | null = null;
-
 /**
- * Get the session manager for the default LLM instance.
+ * Run `fn` with a session opened on `llm`, releasing the lease even when the
+ * callback throws.
  */
-function getSessionManager(): LLMSessionManager {
-  const llm = getDefaultLLM();
-  if (!defaultSessionManager || defaultSessionManager.getLLM() !== llm) {
-    defaultSessionManager = new LLMSessionManager(llm);
+async function runWithSession<T>(
+  llm: LLM,
+  fn: (session: ILLMSession) => Promise<T>,
+  options?: LLMSessionOptions
+): Promise<T> {
+  const session = await LLMSession.open(llm, options);
+  try {
+    return await fn(session);
+  } finally {
+    session.release();
   }
-  return defaultSessionManager;
 }
 
 /**
@@ -2080,42 +2695,30 @@ export async function withLLMSession<T>(
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = getSessionManager();
-  const session = new LLMSession(manager, options);
-
-  try {
-    return await fn(session);
-  } finally {
-    session.release();
-  }
+  return runWithSession(getDefaultLLM(), fn, options);
 }
 
 /**
- * Execute a function with a scoped LLM session using a specific LLM instance.
+ * Execute a function with a scoped LLM session using a specific LlamaCpp instance.
  * Unlike withLLMSession, this does not use the global singleton.
+ *
+ * The session is counted on that instance's lifecycle, so its idle timer will
+ * not unload resources while the session is open.
  */
 export async function withLLMSessionForLlm<T>(
   llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = new LLMSessionManager(llm);
-  const session = new LLMSession(manager, options);
-
-  try {
-    return await fn(session);
-  } finally {
-    session.release();
-  }
+  return runWithSession(llm, fn, options);
 }
 
 /**
- * Check if idle unload is safe (no active sessions or operations).
- * Used internally by LlamaCpp idle timer.
+ * Check if idle unload is safe for the default LLM instance: no active
+ * sessions, no in-flight operations, and no lifecycle transition in progress.
  */
 export function canUnloadLLM(): boolean {
-  if (!defaultSessionManager) return true;
-  return defaultSessionManager.canUnload();
+  return defaultLlamaCpp === null || lifecycleFor(defaultLlamaCpp).canUnload;
 }
 
 // =============================================================================
@@ -2179,61 +2782,69 @@ export function isDarwinExitGuardInstalled(): boolean {
 }
 
 // =============================================================================
-// Singleton for default LLM instance
+// Singleton for default LlamaCpp instance
 // =============================================================================
 
-let defaultLLMInstance: LLM | null = null;
+let defaultLlamaCpp: LlamaCpp | null = null;
 
 /**
- * Get the default LLM instance (creates a LlamaCpp if none set).
+ * Get the default LlamaCpp instance (creates one if needed). The LlamaCpp
+ * constructor installs the darwin exit guard, so any code path that obtains
+ * the singleton is protected.
  */
-export function getDefaultLLM(): LLM {
-  if (!defaultLLMInstance) {
-    defaultLLMInstance = new LlamaCpp();
+export function getDefaultLlamaCpp(): LlamaCpp {
+  if (!defaultLlamaCpp) {
+    defaultLlamaCpp = new LlamaCpp();
   }
-  return defaultLLMInstance;
+  return defaultLlamaCpp;
 }
 
 /**
- * Set the default LLM instance
- */
-export function setDefaultLLM(llm: LLM | null): void {
-  defaultLLMInstance = llm;
-}
-
-/** @deprecated Use getDefaultLLM() */
-export function getDefaultLlamaCpp(): LLM {
-  return getDefaultLLM();
-}
-
-/**
- * Set a custom default LLM instance (useful for testing). Setting a
+ * Set a custom default LlamaCpp instance (useful for testing). Setting a
  * non-null instance also ensures the darwin exit guard is installed — keeps
  * the invariant intact for test doubles that didn't go through the real
  * constructor.
- *
- * @deprecated Use setDefaultLLM()
  */
-export function setDefaultLlamaCpp(llm: LLM | null): void {
+export function setDefaultLlamaCpp(llm: LlamaCpp | null): void {
   if (llm !== null) installDarwinExitGuard();
-  setDefaultLLM(llm);
+  defaultLlamaCpp = llm;
+}
+
+// Fork: LLM-typed default instance. When a HybridLLM (remote embed/rerank/
+// expand + local generate/tokenize) is configured, store/cli code uses this
+// accessor; getDefaultLlamaCpp() remains the LlamaCpp-typed accessor for
+// tokenizer/chunking paths and upstream tests.
+let defaultLLMInstance: LLM | null = null;
+
+/** Get the default LLM instance (HybridLLM when remote embedding is configured). */
+export function getDefaultLLM(): LLM {
+  return defaultLLMInstance ?? getDefaultLlamaCpp();
 }
 
 /**
- * Peek at the default LLM instance without instantiating one. Used by
+ * Set the default LLM instance. When given a LlamaCpp, the LlamaCpp-typed
+ * singleton is kept in sync so tokenizer/chunking paths see the same instance.
+ */
+export function setDefaultLLM(llm: LLM | null): void {
+  defaultLLMInstance = llm;
+  if (llm instanceof LlamaCpp) setDefaultLlamaCpp(llm);
+}
+
+/**
+ * Peek at the default LlamaCpp instance without instantiating one. Used by
  * doctor and lifecycle diagnostics.
  */
 export function hasDefaultLlamaCpp(): boolean {
-  return defaultLLMInstance !== null;
+  return defaultLlamaCpp !== null;
 }
 
 /**
- * Dispose the default LLM instance if it exists.
+ * Dispose the default LlamaCpp instance if it exists.
  * Call this before process exit to prevent NAPI crashes.
  */
 export async function disposeDefaultLlamaCpp(): Promise<void> {
-  if (defaultLLMInstance) {
-    await defaultLLMInstance.dispose();
-    defaultLLMInstance = null;
+  if (defaultLlamaCpp) {
+    await defaultLlamaCpp.dispose();
+    defaultLlamaCpp = null;
   }
 }

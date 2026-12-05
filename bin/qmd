@@ -16,8 +16,8 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Resolve symlinks so global installs (npm link / npm install -g) can find
 // the actual package directory instead of the global bin directory.
@@ -135,27 +135,51 @@ if (!useSourceMode && !existsSync(jsEntry)) {
 // modules for Node. The repo ships bun.lock, so without this check, source
 // builds that use npm would be incorrectly routed to bun, causing ABI
 // mismatches with better-sqlite3 / sqlite-vec (see #381).
+//
+// Package-manager installs keep their lockfile at the install root, above
+// node_modules/ — never inside the package directory itself. A bun global
+// install writes $BUN_INSTALL/install/global/bun.lock while the package
+// lands in .../install/global/node_modules/@tobilu/qmd/, so the package-dir
+// checks below can't match and qmd would run under whatever node is first
+// on PATH. The native modules were built by the installing runtime; after
+// the next Node major upgrade they fail to load (ERR_DLOPEN_FAILED,
+// NODE_MODULE_VERSION mismatch). Apply the same npm-priority rule at the
+// install root when the package directory itself has no lockfile.
+const pathParts = pkgDir.split(sep);
+const nodeModulesIndex = pathParts.lastIndexOf("node_modules");
+const installRoot = nodeModulesIndex === -1 ? null : pathParts.slice(0, nodeModulesIndex).join(sep);
+const hasRootNpmLock = installRoot !== null && existsSync(resolve(installRoot, "package-lock.json"));
+const hasRootBunLock = installRoot !== null
+  && (existsSync(resolve(installRoot, "bun.lock")) || existsSync(resolve(installRoot, "bun.lockb")));
+
 let runnerName = "node";
 if (existsSync(resolve(pkgDir, "package-lock.json"))) {
   runnerName = "node";
 } else if (existsSync(resolve(pkgDir, "bun.lock")) || existsSync(resolve(pkgDir, "bun.lockb"))) {
   runnerName = "bun";
+} else if (hasRootNpmLock) {
+  runnerName = "node";
+} else if (hasRootBunLock) {
+  runnerName = "bun";
 } else {
   runnerName = "node";
 }
 
-const runner = useSourceMode ? sourceRunner : (runnerName === "node" ? "node" : "bun");
-const args = useSourceMode ? sourceArgs : [jsEntry, ...process.argv.slice(2)];
-const needsShell = (runner === "bun") && process.platform === "win32";
+const selected = useSourceMode ? sourceRunner : (runnerName === "node" ? "node" : "bun");
+const launchedByBun = typeof process.versions.bun === "string";
+const runtimeAlreadySelected = !useSourceMode
+  && ((selected === "node" && !launchedByBun) || (selected === "bun" && launchedByBun));
 
 // ABI tripwire (2026-09-12, incident: RMO warm-up looped 1800+ times on
-// ERR_DLOPEN_FAILED). When the resolved runner is Node, the Node the launcher
-// itself runs under is the Node (same PATH, same spawn) that will load the
-// native deps. If it is not the ABI-127 (Node 22) build target this checkout's
-// deps use, fail here with a message that says what happened, instead of dying
-// inside process.dlopen with a stack trace. Bun is exempt: Nix-managed bun
-// loads the current addon set without issue and has no Node-ABI constraint.
-if (runner === "node" && process.versions.modules !== "127") {
+// ERR_DLOPEN_FAILED). When the runtime that will load the native deps is
+// Node, it must be the ABI-127 (Node 22) build target this checkout's deps
+// use. If it is not, fail here with a message that says what happened,
+// instead of dying inside process.dlopen with a stack trace. Bun is exempt:
+// Nix-managed bun loads the current addon set without issue and has no
+// Node-ABI constraint. Upstream's execPath pinning (#577/#319) keeps the
+// spawned runner identical to the launching Node; this tripwire catches the
+// remaining case where node_modules was rebuilt by a different Node major.
+if (selected === "node" && !launchedByBun && process.versions.modules !== "127") {
   console.error(
     `qmd: native deps in this checkout are built for Node 22 (ABI 127), but the ` +
       `resolved Node runner reports ABI ${process.versions.modules} (Node ${process.version}).\n` +
@@ -167,21 +191,43 @@ if (runner === "node" && process.versions.modules !== "127") {
   process.exit(1);
 }
 
-const child = spawn(runner, args, {
-  stdio: "inherit",
-  shell: needsShell,
-});
+// Published packages can reach this launcher under the runtime selected by
+// their lockfile. Starting that same runtime again adds an avoidable process
+// startup to matching-runtime CLI calls. Align argv with the compiled entry
+// point and import it in place; the CLI's main-module guard then behaves
+// exactly as in a direct run.
+if (runtimeAlreadySelected) {
+  process.argv.splice(1, 1, jsEntry);
+  await import(pathToFileURL(jsEntry).href);
+} else {
+  const args = useSourceMode ? sourceArgs : [jsEntry, ...process.argv.slice(2)];
+  // Pin Node to the binary that launched this trampoline. Native addons
+  // (better-sqlite3) are compiled for that install's ABI; spawning PATH
+  // `node` picks up nvm/fnm/mise shims in the project directory and fails
+  // with NODE_MODULE_VERSION / ERR_DLOPEN_FAILED (leftover from #577; #319).
+  // If the trampoline itself is running under bun (`bun bin/qmd`), keep
+  // PATH `node` so we don't load Node-ABI addons into bun.
+  const runner = selected === "node" && !launchedByBun
+    ? process.execPath
+    : selected;
+  const needsShell = (runner === "bun") && process.platform === "win32";
 
-child.on("exit", (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-  } else {
-    process.exit(code ?? 0);
-  }
-});
+  const child = spawn(runner, args, {
+    stdio: "inherit",
+    shell: needsShell,
+  });
 
-child.on("error", (err) => {
-  const name = useSourceMode ? sourceRunner : runnerName;
-  console.error(`qmd: failed to launch ${name}: ${err.message}`);
-  process.exit(1);
-});
+  child.on("exit", (code, signal) => {
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      process.exit(code ?? 0);
+    }
+  });
+
+  child.on("error", (err) => {
+    const name = useSourceMode ? sourceRunner : runnerName;
+    console.error(`qmd: failed to launch ${name}: ${err.message}`);
+    process.exit(1);
+  });
+}
