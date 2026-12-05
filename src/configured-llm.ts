@@ -46,6 +46,44 @@ export function resolveRemoteEmbedUri(models?: ModelsConfig): string | null {
 }
 
 /**
+ * The fork's own remote-config keys from a parsed models section: the
+ * *_api_* endpoint/key triplets plus embed_prompt_format.
+ *
+ * These keys select the remote endpoints and the remote prompt format; unlike
+ * embedOptions/rerankOptions (custom model URIs/options behind the trust
+ * gate) they carry no model URIs, so they may reach createConfiguredLLM even
+ * when a project-local config is untrusted. Dropping them under an untrusted
+ * config would silently fall back to local models — the exact failure mode
+ * the fork's fail-fast remote config exists to prevent. Env vars are read
+ * inside createConfiguredLLM regardless; this covers the YAML half.
+ *
+ * Returns undefined when the section carries none of the keys, so
+ * createConfiguredLLM sees "no fork remote config" and stays local-only.
+ */
+export function forkRemoteConfigKeys(models?: ModelsConfig): ModelsConfig | undefined {
+  if (!models) return undefined;
+  const picked: ModelsConfig = {};
+  let found = false;
+  const copy = <K extends keyof ModelsConfig>(key: K): void => {
+    if (models[key] !== undefined) {
+      picked[key] = models[key];
+      found = true;
+    }
+  };
+  copy("embed_api_url");
+  copy("embed_api_model");
+  copy("embed_api_key");
+  copy("rerank_api_url");
+  copy("rerank_api_model");
+  copy("rerank_api_key");
+  copy("expand_api_url");
+  copy("expand_api_model");
+  copy("expand_api_key");
+  copy("embed_prompt_format");
+  return found ? picked : undefined;
+}
+
+/**
  * Build the LLM backend implied by config/env.
  *
  * The fork's remote path (HybridLLM + RemoteLLM) is opt-in via the fork's own

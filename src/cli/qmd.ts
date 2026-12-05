@@ -130,7 +130,7 @@ import { hasVectorIndex, storedEmbedding } from "../vec-layout.js";
 import { RemoteEmbedder, isRemoteEmbedModel } from "../remote-embed.js";
 import { JevReranker, isJevModel } from "../jev.js";
 import { disposeDefaultLlamaCpp, getDefaultLLM, setDefaultLLM, getDefaultLlamaCpp, setDefaultLlamaCpp, LlamaCpp, withLLMSession, pullModels, DEFAULT_MODEL_CACHE_DIR, resolveEmbedModel, resolveGenerateModel, resolveRerankModel, resolveModels, inspectGgufFile, isDarwinMetalMitigationActive } from "../llm.js";
-import { createConfiguredLLM } from "../configured-llm.js";
+import { createConfiguredLLM, forkRemoteConfigKeys } from "../configured-llm.js";
 import {
   formatSearchResults,
   formatDocuments,
@@ -212,10 +212,14 @@ function getStore(): ReturnType<typeof createStore> {
     const modelsForLlm = trusted ? activeModels : resolveModels();
     // Fork: route through createConfiguredLLM so remote embedding/rerank/
     // expansion (env vars or YAML *_api_* keys) is honored; falls back to a
-    // local-only LlamaCpp when no remote config is present. The fork's *_api_*
-    // keys ride along with the trusted config; env-var remote config is read
-    // inside createConfiguredLLM regardless of the trust branch.
-    const llm = createConfiguredLLM(trusted ? config.models : undefined, {
+    // local-only LlamaCpp when no remote config is present. The fork's own
+    // *_api_* keys + embed_prompt_format must reach createConfiguredLLM
+    // regardless of the trust branch (env vars are read inside it anyway):
+    // dropping them under an untrusted project-local config would silently
+    // fall back to local models — the failure mode the fork's fail-fast
+    // exists to prevent. Upstream's embedOptions/rerankOptions carry gated
+    // custom model URIs and stay behind the trust branch.
+    const llm = createConfiguredLLM(trusted ? config.models : forkRemoteConfigKeys(config.models), {
       embedModel: modelsForLlm.embed,
       embedOptions: trusted ? config.models?.embedOptions : undefined,
       generateModel: modelsForLlm.generate,

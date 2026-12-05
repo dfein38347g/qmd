@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "http";
-import { createConfiguredLLM, resolveRemoteEmbedUri } from "../src/configured-llm.js";
+import { createConfiguredLLM, resolveRemoteEmbedUri, forkRemoteConfigKeys } from "../src/configured-llm.js";
 import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "../src/remote-llm.js";
 import { HybridLLM } from "../src/hybrid-llm.js";
 import { RemoteEmbedder } from "../src/remote-embed.js";
@@ -1583,6 +1583,72 @@ describe("createConfiguredLLM — trust alignment (B.1)", () => {
     expect(llm).toBeInstanceOf(LlamaCpp);
     expect(llm).not.toBeInstanceOf(HybridLLM);
     expect(llm.usesRemoteEmbedding).not.toBe(true);
+  });
+});
+
+// =============================================================================
+// FIX 3: the CLI trust gate passes forkRemoteConfigKeys(config.models) when a
+// project-local config is untrusted, so the fork's YAML *_api_* keys still
+// reach createConfiguredLLM. These tests pin the extraction contract.
+// =============================================================================
+
+describe("forkRemoteConfigKeys — trust-gate extraction (FIX 3)", () => {
+  it("extracts every fork *_api_* key plus embed_prompt_format, and nothing else", () => {
+    const picked = forkRemoteConfigKeys({
+      embed: "http://embed.invalid/v1#some-model",
+      embedOptions: { dimensions: 2 },
+      rerank: "jev:local-reranker",
+      rerankOptions: { model: "rerank-uri" },
+      generate: "hf:local/gen.gguf",
+      embed_api_url: "http://embed-api.invalid/v1",
+      embed_api_model: "bge-m3",
+      embed_api_key: "embed-key",
+      rerank_api_url: "http://rerank.invalid/v1",
+      rerank_api_model: "reranker",
+      rerank_api_key: "rerank-key",
+      expand_api_url: "http://expand.invalid/v1",
+      expand_api_model: "expander",
+      expand_api_key: "expand-key",
+      embed_prompt_format: "embeddinggemma",
+    });
+    expect(picked).toEqual({
+      embed_api_url: "http://embed-api.invalid/v1",
+      embed_api_model: "bge-m3",
+      embed_api_key: "embed-key",
+      rerank_api_url: "http://rerank.invalid/v1",
+      rerank_api_model: "reranker",
+      rerank_api_key: "rerank-key",
+      expand_api_url: "http://expand.invalid/v1",
+      expand_api_model: "expander",
+      expand_api_key: "expand-key",
+      embed_prompt_format: "embeddinggemma",
+    });
+    // Gated upstream keys (custom model URIs/options) must NOT ride along.
+    expect(picked).not.toHaveProperty("embed");
+    expect(picked).not.toHaveProperty("embedOptions");
+    expect(picked).not.toHaveProperty("rerank");
+    expect(picked).not.toHaveProperty("rerankOptions");
+    expect(picked).not.toHaveProperty("generate");
+  });
+
+  it("returns undefined when no fork keys are present", () => {
+    expect(forkRemoteConfigKeys(undefined)).toBeUndefined();
+    expect(forkRemoteConfigKeys({
+      embed: "hf:local/embed.gguf",
+      embedOptions: { dimensions: 2 },
+    })).toBeUndefined();
+  });
+
+  it("the picked keys alone activate the fork remote path (YAML-only, env cleared)", async () => {
+    // Mirrors the untrusted-project-local-config scenario: the CLI hands
+    // createConfiguredLLM only the extracted fork keys.
+    const llm = await withQmdEnv({}, () => createConfiguredLLM(forkRemoteConfigKeys({
+      embed_api_url: "http://yaml-embed.invalid/v1",
+      embed_api_model: "yaml-embed",
+    }), { embedModel: "hf:local/embed.gguf" }));
+    expect(llm).toBeInstanceOf(HybridLLM);
+    expect(llm.usesRemoteEmbedding).toBe(true);
+    expect(llm.embedModelName).toBe("yaml-embed");
   });
 });
 
