@@ -9,6 +9,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import { createConfiguredLLM } from "../src/configured-llm.js";
 import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "../src/remote-llm.js";
 import { HybridLLM } from "../src/hybrid-llm.js";
+import { RemoteEmbedder } from "../src/remote-embed.js";
 import { isRemoteModel, formatQueryForEmbedding, formatDocForEmbedding, getDefaultLLM, setDefaultLLM, LlamaCpp, resolveEmbedContextSize, resolveEmbedPromptFormat, resetEmbedPromptFormatCacheForTest } from "../src/llm.js";
 import type { LLM, EmbeddingResult, RerankResult, Queryable, GenerateResult, ModelInfo } from "../src/llm.js";
 
@@ -36,6 +37,25 @@ beforeAll(async () => {
 
     try {
       const result = mockHandler(req, body);
+      // OpenAI-compatible servers echo the requested model in embeddings
+      // responses. RemoteEmbedder validates body.model against the configured
+      // model id, so the mock must echo it. Only embeddings responses (those
+      // carrying a `data` array) are touched; rerank (`results`) and expand
+      // (`choices`) bodies pass through unchanged.
+      if (
+        result.body && typeof result.body === "object" && !Array.isArray(result.body)
+        && Array.isArray((result.body as any).data)
+        && (result.body as any).model === undefined
+      ) {
+        try {
+          const requestJson = JSON.parse(body);
+          if (requestJson && typeof requestJson.model === "string") {
+            (result.body as any).model = requestJson.model;
+          }
+        } catch {
+          // Non-JSON request body; leave the response unchanged.
+        }
+      }
       res.writeHead(result.status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result.body));
     } catch (err: any) {
@@ -86,6 +106,74 @@ function withRemoteEnvCleared<T>(fn: () => T): T {
       if (value !== undefined) process.env[key] = value;
     }
   }
+}
+
+/**
+ * Hermetic env isolation for the remote-embed migration tests: clears every
+ * QMD_*API* variable (including QMD_EMBED_API_KEY), applies `vars`, runs fn,
+ * then restores the host state. Awaited so async fns finish before restore.
+ */
+async function withQmdEnv<T>(vars: Record<string, string | undefined>, fn: () => T): Promise<T> {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("QMD_") && key.includes("API")) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+  }
+  for (const [key, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("QMD_") && key.includes("API")) delete process.env[key];
+    }
+    for (const [key, value] of Object.entries(saved)) {
+      if (value !== undefined) process.env[key] = value;
+    }
+  }
+}
+
+/** Reserve an ephemeral port, then release it so connections are refused. */
+function reserveClosedPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (typeof addr !== "object" || addr === null) {
+        reject(new Error("could not determine port"));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/** Minimal local LLM stand-in for HybridLLM composition (generation/tokenizer side). */
+function createMockLocalLLM(): LLM {
+  const localTokens = [1, 2, 3] as any;
+  return {
+    embedModelName: "local-model",
+    generateModelName: "local-generate-model",
+    rerankModelName: "local-rerank-model",
+    embed: async () => ({ embedding: [0.5], model: "local-model" }),
+    embedBatch: async (texts) => texts.map(() => ({ embedding: [0.5], model: "local-model" })),
+    generate: async () => ({ text: "expanded", model: "local-model", done: true }),
+    modelExists: async (model) => ({ name: model, exists: true }),
+    expandQuery: async () => [{ type: "lex" as const, text: "expanded query" }],
+    rerank: async (_query, documents) => ({
+      results: documents.map((doc, index) => ({ file: doc.file, score: 0.42, index })),
+      model: "local-rerank-model",
+    }),
+    tokenize: async () => localTokens,
+    detokenize: async () => "detokenized",
+    dispose: async () => {},
+  };
 }
 
 // =============================================================================
@@ -191,19 +279,24 @@ describe("RemoteLLM", () => {
   });
 
   describe("auth", () => {
-    it("should send Authorization header when key is set", async () => {
+    it("sends the Authorization header from QMD_EMBED_API_KEY when a key is configured", async () => {
       let authHeader: string | undefined;
       setMockHandler((req) => {
         authHeader = req.headers["authorization"] as string;
         return {
           status: 200,
-          body: { data: [{ embedding: [1.0], index: 0 }] },
+          body: { model: "test-model", data: [{ embedding: [1.0], index: 0 }] },
         };
       });
 
-      const llm = createRemoteLLM({ embedApiKey: "test-key-123" });
-      await llm.embed("test");
-      expect(authHeader).toBe("Bearer test-key-123");
+      // Upstream's security model keeps the credential an env-var NAME
+      // reference: the embed header value must come from QMD_EMBED_API_KEY,
+      // not from the config value (which may originate from YAML).
+      await withQmdEnv({ QMD_EMBED_API_KEY: "env-key-123" }, async () => {
+        const llm = createRemoteLLM({ embedApiKey: "config-value-not-used-for-embed" });
+        await llm.embed("test");
+      });
+      expect(authHeader).toBe("Bearer env-key-123");
     });
 
     it("should not send Authorization header when no key", async () => {
@@ -212,12 +305,14 @@ describe("RemoteLLM", () => {
         authHeader = req.headers["authorization"] as string;
         return {
           status: 200,
-          body: { data: [{ embedding: [1.0], index: 0 }] },
+          body: { model: "test-model", data: [{ embedding: [1.0], index: 0 }] },
         };
       });
 
-      const llm = createRemoteLLM();
-      await llm.embed("test");
+      await withQmdEnv({}, async () => {
+        const llm = createRemoteLLM();
+        await llm.embed("test");
+      });
       expect(authHeader).toBeUndefined();
     });
   });
@@ -250,7 +345,10 @@ describe("RemoteLLM", () => {
       }));
 
       const llm = createRemoteLLM();
-      await expect(llm.embed("test")).rejects.toThrow("500");
+      // RemoteEmbedder routes through upstream's postModelJson, which
+      // deliberately does not leak status codes or response text; every
+      // transport/HTTP failure surfaces as this single message.
+      await expect(llm.embed("test")).rejects.toThrow("Remote model request failed");
     });
 
     it("should open circuit breaker after failures", async () => {
@@ -510,28 +608,6 @@ describe("RemoteLLM", () => {
 // =============================================================================
 
 describe("HybridLLM", () => {
-  // Simple mock local LLM
-  function createMockLocalLLM(): LLM {
-    const localTokens = [1, 2, 3] as any;
-    return {
-      embedModelName: "local-model",
-      generateModelName: "local-generate-model",
-      rerankModelName: "local-rerank-model",
-      embed: async () => ({ embedding: [0.5], model: "local-model" }),
-      embedBatch: async (texts) => texts.map(() => ({ embedding: [0.5], model: "local-model" })),
-      generate: async () => ({ text: "expanded", model: "local-model", done: true }),
-      modelExists: async (model) => ({ name: model, exists: true }),
-      expandQuery: async () => [{ type: "lex" as const, text: "expanded query" }],
-      rerank: async (_query, documents) => ({
-        results: documents.map((doc, index) => ({ file: doc.file, score: 0.42, index })),
-        model: "local-rerank-model",
-      }),
-      tokenize: async () => localTokens,
-      detokenize: async () => "detokenized",
-      dispose: async () => {},
-    };
-  }
-
   it("should route embed to remote", async () => {
     setMockHandler(() => ({
       status: 200,
@@ -1345,5 +1421,191 @@ describe("Local-only LlamaCpp path", () => {
     const formatted = formatDocForEmbedding("doc content", "My Doc");
     expect(formatted).toContain("title: My Doc");
     expect(formatted).toContain("text: doc content");
+  });
+});
+
+// =============================================================================
+// Task A: migration onto upstream's RemoteEmbedder
+//   A.1 URI bridge (configured-llm), A.2 embedBatch delegation, A.3 probe
+// =============================================================================
+
+describe("createConfiguredLLM — remote-embed URI bridge (A.1)", () => {
+  it("uses a models.embed http[s] URI directly (upstream-native form)", async () => {
+    const llm = await withQmdEnv({}, () => createConfiguredLLM({
+      embed: `${baseUrl()}#uri-model`,
+    }));
+    expect(llm).toBeInstanceOf(HybridLLM);
+    // Ruling: the vector tag is the plain configured model name, never the
+    // remote-openai:<sha256> identity RemoteEmbedder computes internally.
+    expect(llm.embedModelName).toBe("uri-model");
+    expect(llm.usesRemoteEmbedding).toBe(true);
+  });
+
+  it("prefers a models.embed http URI over env/YAML config", async () => {
+    const llm = await withQmdEnv(
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
+      () => createConfiguredLLM({ embed: `${baseUrl()}#uri-model` }),
+    );
+    expect(llm.embedModelName).toBe("uri-model");
+  });
+
+  it("ignores a non-http models.embed and falls through to env config", async () => {
+    const llm = await withQmdEnv(
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-model" },
+      () => createConfiguredLLM({
+        embed: "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf",
+      }),
+    );
+    expect(llm).toBeInstanceOf(HybridLLM);
+    expect(llm.embedModelName).toBe("env-model");
+  });
+
+  it("synthesizes the URI from QMD_EMBED_API_URL + QMD_EMBED_API_MODEL", async () => {
+    const llm = await withQmdEnv(
+      { QMD_EMBED_API_URL: `${baseUrl()}/`, QMD_EMBED_API_MODEL: "env-embed" },
+      () => createConfiguredLLM(),
+    );
+    expect(llm).toBeInstanceOf(HybridLLM);
+    expect(llm.embedModelName).toBe("env-embed");
+  });
+
+  it("synthesizes the URI from YAML embed_api_url + embed_api_model", async () => {
+    const llm = await withQmdEnv({}, () => createConfiguredLLM({
+      embed_api_url: baseUrl(),
+      embed_api_model: "yaml-embed",
+    }));
+    expect(llm).toBeInstanceOf(HybridLLM);
+    expect(llm.embedModelName).toBe("yaml-embed");
+  });
+
+  it("prefers env over YAML for the embed endpoint", async () => {
+    const llm = await withQmdEnv(
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-wins" },
+      () => createConfiguredLLM({ embed_api_url: baseUrl(), embed_api_model: "yaml-loses" }),
+    );
+    expect(llm.embedModelName).toBe("env-wins");
+  });
+
+  it("throws on incomplete remote config (url without model)", () => {
+    expect(() => withRemoteEnvCleared(() => createConfiguredLLM({ embed_api_url: baseUrl() })))
+      .toThrow(/incomplete remote embedding/i);
+  });
+
+  it("throws on incomplete remote config (model without url)", () => {
+    expect(() => withRemoteEnvCleared(() => createConfiguredLLM({ embed_api_model: "bge-m3" })))
+      .toThrow(/incomplete remote embedding/i);
+  });
+});
+
+describe("RemoteLLM.embedBatch delegates to RemoteEmbedder (A.2)", () => {
+  it("splits >64 texts into requests of at most 64 (effective batch = min(maxBatchSize, 64))", async () => {
+    const chunkSizes: number[] = [];
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockImplementation(
+      async (texts: string[]) => {
+        chunkSizes.push(texts.length);
+        return texts.map((_, i) => [i * 0.1, 0.5]);
+      },
+    );
+    try {
+      const llm = createRemoteLLM({ maxBatchSize: 100 });
+      const texts = Array.from({ length: 100 }, (_, i) => `text ${i}`);
+      const results = await llm.embedBatch(texts);
+      expect(results).toHaveLength(100);
+      // maxBatchSize 100 is capped by RemoteEmbedder's 64-input hard limit.
+      expect(chunkSizes).toEqual([64, 36]);
+      expect(results[99]!.embedding).toEqual([99 * 0.1, 0.5]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("respects maxBatchSize below the 64-input ceiling", async () => {
+    const chunkSizes: number[] = [];
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockImplementation(
+      async (texts: string[]) => {
+        chunkSizes.push(texts.length);
+        return texts.map((_, i) => [i]);
+      },
+    );
+    try {
+      const llm = createRemoteLLM(); // default maxBatchSize: 32
+      const texts = Array.from({ length: 40 }, (_, i) => `t${i}`);
+      await llm.embedBatch(texts);
+      expect(chunkSizes).toEqual([32, 8]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("propagates an oversized-input error through the circuit breaker", async () => {
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockRejectedValue(
+      new Error("Invalid remote embedding inputs (max 64 inputs, 64 KiB each)"),
+    );
+    try {
+      const llm = createRemoteLLM();
+      // Trip the breaker (maxFailures = 3) with oversized-input rejections.
+      for (let i = 0; i < 3; i++) {
+        await expect(llm.embed("x".repeat(70 * 1024)))
+          .rejects.toThrow("Invalid remote embedding inputs");
+      }
+      // Breaker open: fail fast without touching the embedder again.
+      const callsBefore = spy.mock.calls.length;
+      await expect(llm.embed("small")).rejects.toThrow("circuit breaker");
+      expect(spy.mock.calls.length).toBe(callsBefore);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("tags results with the configured model name, not the RemoteEmbedder hash", async () => {
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockResolvedValue([[0.1, 0.2, 0.3]]);
+    try {
+      const llm = createRemoteLLM({ embedApiModel: "embed" });
+      expect(llm.embedModelName).toBe("embed");
+      const results = await llm.embedBatch(["hello"]);
+      expect(results[0]!.embedding).toEqual([0.1, 0.2, 0.3]);
+      // Ruling: vectors stay tagged with the plain configured model name so
+      // production embeddings never need a forced re-embed.
+      expect(results[0]!.model).toBe("embed");
+      expect(results[0]!.model).not.toMatch(/^remote-openai:/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("throws on a dimension mismatch across calls", async () => {
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch")
+      .mockResolvedValueOnce([[1, 2, 3]])
+      .mockResolvedValueOnce([[1, 2]]);
+    try {
+      const llm = createRemoteLLM();
+      // First call locks the expected dimension to 3.
+      await llm.embedBatch(["first"]);
+      // Second call returns 2-dim vectors: the remote model changed underneath.
+      await expect(llm.embedBatch(["second"])).rejects.toThrow("dimension mismatch");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("pre-flight probe (A.3)", () => {
+  it("fails fast through HybridLLM when the embed endpoint is unreachable", async () => {
+    const port = await reserveClosedPort();
+    const remote = createRemoteLLM({ embedApiUrl: `http://127.0.0.1:${port}/v1` });
+    const hybrid = new HybridLLM(remote, createMockLocalLLM());
+    // Mirrors the CLI vectorIndex probe: llm.embed("preflight probe", { model }).
+    // The CLI wrapper adds the configured model name around this error.
+    await expect(hybrid.embed("preflight probe", { model: "test-model" }))
+      .rejects.toThrow("Remote model request failed");
+  });
+
+  it("repeated probe failures trip the embed circuit breaker", async () => {
+    const port = await reserveClosedPort();
+    const llm = createRemoteLLM({ embedApiUrl: `http://127.0.0.1:${port}/v1` });
+    for (let i = 0; i < 3; i++) {
+      await expect(llm.embed("preflight probe")).rejects.toThrow("Remote model request failed");
+    }
+    await expect(llm.embed("preflight probe")).rejects.toThrow("circuit breaker");
   });
 });
