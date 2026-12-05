@@ -1539,6 +1539,53 @@ describe("createConfiguredLLM — fork remote path (A.1)", () => {
   });
 });
 
+// =============================================================================
+// Task B: config/trust alignment
+//   B.1 The fork's remote path is operator config (env/QMD_*API*), read inside
+//   createConfiguredLLM regardless of the project-local trust gate. These tests
+//   pin the gating behavior with no project-local config in scope.
+// =============================================================================
+
+describe("createConfiguredLLM — trust alignment (B.1)", () => {
+  // Hermetic config isolation (same idiom as the format tests above): the
+  // assertions must not depend on the host's ~/.config/qmd/index.yml.
+  let savedConfigDir: string | undefined;
+  let savedPromptFormat: string | undefined;
+  beforeEach(() => {
+    savedConfigDir = process.env.QMD_CONFIG_DIR;
+    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
+    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
+    delete process.env.QMD_EMBED_PROMPT_FORMAT;
+    resetEmbedPromptFormatCacheForTest();
+  });
+  afterEach(() => {
+    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
+    else process.env.QMD_CONFIG_DIR = savedConfigDir;
+    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
+    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
+    resetEmbedPromptFormatCacheForTest();
+  });
+
+  it("activates the remote backend from env vars with no project-local config", async () => {
+    const llm = await withQmdEnv(
+      { QMD_EMBED_API_URL: baseUrl(), QMD_EMBED_API_MODEL: "env-embed" },
+      () => createConfiguredLLM(),
+    );
+    expect(llm).toBeInstanceOf(HybridLLM);
+    expect(llm.usesRemoteEmbedding).toBe(true);
+    expect(llm.embedModelName).toBe("env-embed");
+  });
+
+  it("returns the plain local backend when neither env var is set", async () => {
+    const llm = await withQmdEnv({}, () => createConfiguredLLM(undefined, {
+      embedModel: "hf:local/embed.gguf",
+    }));
+    expect(llm).toBeInstanceOf(LlamaCpp);
+    expect(llm).not.toBeInstanceOf(HybridLLM);
+    expect(llm.usesRemoteEmbedding).not.toBe(true);
+  });
+});
+
 describe("RemoteLLM.embedBatch delegates to RemoteEmbedder (A.2)", () => {
   it("splits >64 texts into requests of at most 64 (effective batch = min(maxBatchSize, 64))", async () => {
     const chunkSizes: number[] = [];
