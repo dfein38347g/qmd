@@ -22,7 +22,7 @@ import {
   type VectorSearchOptions,
   type ExpandQueryOptions,
 } from "../src/index.js";
-import { setDefaultLlamaCpp } from "../src/llm.js";
+import { setDefaultLlamaCpp, resetEmbedPromptFormatCacheForTest } from "../src/llm.js";
 import { VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE } from "../src/vec-layout.js";
 
 // =============================================================================
@@ -667,6 +667,25 @@ describe("searchLex (BM25)", () => {
 });
 
 describe("searchVector", () => {
+  // Hermetic: the default (auto) behavior must not depend on the host's
+  // ~/.config/qmd/index.yml, which may set embed_prompt_format.
+  let savedConfigDir: string | undefined;
+  let savedPromptFormat: string | undefined;
+  beforeEach(() => {
+    savedConfigDir = process.env.QMD_CONFIG_DIR;
+    savedPromptFormat = process.env.QMD_EMBED_PROMPT_FORMAT;
+    process.env.QMD_CONFIG_DIR = "/nonexistent-qmd-upgrade-test";
+    delete process.env.QMD_EMBED_PROMPT_FORMAT;
+    resetEmbedPromptFormatCacheForTest();
+  });
+  afterEach(() => {
+    if (savedConfigDir === undefined) delete process.env.QMD_CONFIG_DIR;
+    else process.env.QMD_CONFIG_DIR = savedConfigDir;
+    if (savedPromptFormat === undefined) delete process.env.QMD_EMBED_PROMPT_FORMAT;
+    else process.env.QMD_EMBED_PROMPT_FORMAT = savedPromptFormat;
+    resetEmbedPromptFormatCacheForTest();
+  });
+
   test("uses the per-store LLM for query embeddings with remote SDK config", async () => {
     await withRemoteEnvCleared(async () => {
       const store = await createStore({
