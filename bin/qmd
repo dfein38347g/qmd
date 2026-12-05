@@ -185,7 +185,7 @@ if (selected === "node" && !launchedByBun && process.versions.modules !== "127")
       `resolved Node runner reports ABI ${process.versions.modules} (Node ${process.version}).\n` +
       `  If node_modules was just (re)installed by a different Node, rebuild the native ` +
       `modules for Node 22:\n` +
-      `    cd ${pkgDir} && PATH="$HOME/.hermes/node/bin:$PATH" npm rebuild better-sqlite3\n` +
+      `    cd ${pkgDir} && PATH="$HOME/.hermes/node/bin:$PATH" npm rebuild better-sqlite3 sqlite-vec\n` +
       `  (or re-run the install with hermes Node 22 first on PATH).`
   );
   process.exit(1);
