@@ -10,6 +10,7 @@ import { createConfiguredLLM, resolveRemoteEmbedUri } from "../src/configured-ll
 import { RemoteLLM, remoteConfigFromEnv, type RemoteLLMConfig } from "../src/remote-llm.js";
 import { HybridLLM } from "../src/hybrid-llm.js";
 import { RemoteEmbedder } from "../src/remote-embed.js";
+import { postModelJson } from "../src/remote-http.js";
 import { isRemoteModel, formatQueryForEmbedding, formatDocForEmbedding, getDefaultLLM, setDefaultLLM, LlamaCpp, resolveEmbedContextSize, resolveEmbedPromptFormat, resetEmbedPromptFormatCacheForTest } from "../src/llm.js";
 import type { LLM, EmbeddingResult, RerankResult, Queryable, GenerateResult, ModelInfo } from "../src/llm.js";
 
@@ -1672,5 +1673,48 @@ describe("pre-flight probe (A.3)", () => {
       await expect(llm.embed("preflight probe")).rejects.toThrow("Remote model request failed");
     }
     await expect(llm.embed("preflight probe")).rejects.toThrow("circuit breaker");
+  });
+});
+
+// =============================================================================
+// Production fix: embed read timeout must survive the RemoteEmbedder migration
+// (QMD_REMOTE_READ_TIMEOUT / embedReadTimeoutMs was dead on the embed path
+// once postModelJson's hardcoded 30s cap took over; a caller signal can only
+// shorten a deadline, never extend it).
+// =============================================================================
+
+describe("embed read timeout plumbing", () => {
+  it("postModelJson aborts at a custom timeoutMs when the response is delayed", async () => {
+    // Simulate a slow embed server: fetch resolves long after the timeout fired.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return Response.json({ model: "m", data: [] });
+    });
+    try {
+      await expect(
+        postModelJson(
+          "http://127.0.0.1:1/v1/embeddings",
+          { model: "m", input: ["x"] },
+          undefined,
+          undefined,
+          40, // custom timeout: aborts at 40ms, well before the 150ms response
+        ),
+      ).rejects.toThrow("Remote model request aborted");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("RemoteLLM.embedBatch forwards embedReadTimeoutMs to the embedder", async () => {
+    const spy = vi.spyOn(RemoteEmbedder.prototype, "embedBatch").mockResolvedValue([[0.1, 0.2]]);
+    try {
+      const llm = createRemoteLLM({ embedReadTimeoutMs: 12345 });
+      await llm.embedBatch(["hello"]);
+      // Third argument is the configured read timeout; without it postModelJson
+      // would cap embeds at its 30s default and ignore QMD_REMOTE_READ_TIMEOUT.
+      expect(spy).toHaveBeenCalledWith(["hello"], undefined, 12345);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

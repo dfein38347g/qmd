@@ -239,7 +239,7 @@ export class RemoteLLM implements LLM {
     for (let i = 0; i < texts.length; i += batchSize) {
       const chunk = texts.slice(i, i + batchSize);
       try {
-        const vectors = await this.embedder.embedBatch(chunk, options?.signal);
+        const vectors = await this.embedder.embedBatch(chunk, options?.signal, this.config.embedReadTimeoutMs);
         // Cross-call dimension check (kept from the fork's HTTP implementation):
         // a model swap behind the same endpoint must not mix vector spaces.
         if (vectors.length > 0) {

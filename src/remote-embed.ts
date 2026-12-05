@@ -62,7 +62,7 @@ export class RemoteEmbedder {
     this.modelName = `remote-openai:${createHash("sha256").update(identity).digest("hex")}`;
   }
 
-  async embedBatch(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+  async embedBatch(texts: string[], signal?: AbortSignal, timeoutMs?: number): Promise<number[][]> {
     signal?.throwIfAborted();
     if (!Array.isArray(texts) || texts.length > 64 || texts.some(text => typeof text !== "string" || !text.length || !text.isWellFormed() || Buffer.byteLength(text, "utf8") > 64 * 1024)) {
       throw new Error("Invalid remote embedding inputs (max 64 inputs, 64 KiB each)");
@@ -75,7 +75,7 @@ export class RemoteEmbedder {
       input: [...texts],
       encoding_format: "float",
       ...(this.options.dimensions !== undefined ? { dimensions: this.options.dimensions } : {}),
-    }, this.options.apiKeyEnv, signal);
+    }, this.options.apiKeyEnv, signal, timeoutMs);
     const invalid = () => new Error("Invalid remote embedding response");
     if (!record(body) || body.model !== this.endpoint.modelId || !Array.isArray(body.data) || body.data.length !== count) throw invalid();
     const vectors: number[][] = new Array(count);

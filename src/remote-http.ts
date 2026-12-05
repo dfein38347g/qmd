@@ -12,6 +12,7 @@ export async function postModelJson(
   payload: unknown,
   apiKeyEnv?: string,
   callerSignal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<unknown> {
   const body = JSON.stringify(payload);
   if (Buffer.byteLength(body, "utf8") > MAX_REQUEST_BYTES) {
@@ -29,7 +30,7 @@ export async function postModelJson(
   const signal = callerSignal
     ? AbortSignal.any([callerSignal, controller.signal])
     : controller.signal;
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs ?? TIMEOUT_MS);
   timer.unref();
   let cancelBody: (() => Promise<void>) | undefined;
   try {
