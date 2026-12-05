@@ -814,8 +814,12 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     }),
     searchVector: (q, opts) => admit("searchVector", async () => {
       const filter = opts?.filter === undefined ? undefined : parseMetadataFilter(opts.filter);
-      return withLLMSessionForLlm(llm, session =>
-        internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter),
+      // Fork: resolve the active LLM at call time so a per-store replacement
+      // (store.internal.llm) wins, matching the Store method's getLlm(store)
+      // semantics. The closure's llm is the creation-time default.
+      const activeLlm = internal.llm ?? llm;
+      return withLLMSessionForLlm(activeLlm, session =>
+        internal.searchVec(q, activeLlm.embedModelName, opts?.limit, opts?.collection, session, undefined, filter),
         { signal: opts?.signal, name: "searchVector" });
     }),
     expandQuery: (q) => admit("expandQuery", async () => internal.expandQuery(q)),

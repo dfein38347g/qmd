@@ -123,6 +123,11 @@ function normaliseEmbedPromptFormat(raw: string | undefined): EmbedPromptFormat 
 
 let cachedEmbedPromptFormat: EmbedPromptFormat | null = null;
 
+/** Test hook: clear the memoized prompt format so config/env changes re-read. */
+export function resetEmbedPromptFormatCacheForTest(): void {
+  cachedEmbedPromptFormat = null;
+}
+
 /**
  * Read embed_prompt_format from the index.yml models block, memoized.
  *

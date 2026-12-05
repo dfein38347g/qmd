@@ -709,10 +709,11 @@ describe("searchVector", () => {
       try {
         store.internal.ensureVecTable(3);
         await expect(store.searchVector("remote query", { limit: 1 })).resolves.toEqual([]);
-        expect(embedCalls).toEqual([{
-          text: "remote query",
-          options: { model: "remote-embed", isQuery: true },
-        }]);
+        expect(embedCalls).toHaveLength(1);
+        expect(embedCalls[0]!.text).toBe("remote query");
+        // The session wrapper adds an abort signal to options; match the
+        // fields this test cares about.
+        expect(embedCalls[0]!.options).toMatchObject({ model: "remote-embed", isQuery: true });
       } finally {
         setDefaultLlamaCpp(null);
         await store.close();

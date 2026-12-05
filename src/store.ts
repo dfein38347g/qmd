@@ -6079,11 +6079,15 @@ export async function rerank(query: string, documents: { file: string; text: str
 
     // Complete scores arrive before any writes. Index, not file, identifies a
     // chunk: two different chunks can have the same file name.
+    // Fork: the model that actually produced the scores is authoritative for
+    // the cache key (a fallback or swapped backend reports it in the result
+    // envelope); fall back to the resolved model (#764) when absent.
+    const producingModel = rerankResult.model || cacheModel;
     db.transaction(() => {
       for (const result of rerankResult.results) {
         signal?.throwIfAborted();
         const chunk = uncachedDocs[result.index]!.text;
-        const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: cacheModel, chunk });
+        const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: producingModel, chunk });
         setCachedResult(db, cacheKey, result.score.toString());
         cachedResults.set(chunk, result.score);
       }

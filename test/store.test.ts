@@ -1378,6 +1378,8 @@ describe("Caching", () => {
     expect(recoveredRemote).toEqual([{ file: "doc.md", score: 0.91 }]);
 
     await cleanupTestDb(store);
+  });
+
   test("rerank cache key includes the resolved rerank model (#764)", async () => {
     const store = await createTestStore();
     const query = "rerank cache model swap";
@@ -1398,7 +1400,7 @@ describe("Caching", () => {
     const modelA = "hf:example/rerank-a/a.gguf";
     const modelB = "hf:example/rerank-b/b.gguf";
     const mockA = makeMock(modelA, 0.11);
-    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue(mockA.llm as any);
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLLM") /* merged code resolves the default instance via getDefaultLLM() */.mockReturnValue(mockA.llm as any);
 
     try {
       const first = await store.rerank(query, docs);
@@ -5558,8 +5560,12 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
       model: "mock-reranker",
     }));
 
-    const llmSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp").mockReturnValue({
+    const llmSpy = vi.spyOn(llmModule, "getDefaultLLM") /* merged code resolves the default instance via getDefaultLLM() */.mockReturnValue({
       rerank: rerankSpy,
+      // A real reranker reports its own model in results AND exposes it as
+      // rerankModelName; the cache read/write keys must agree for the second
+      // call to hit the cache (producing-model keying, db5a32e).
+      rerankModelName: "mock-reranker",
     } as any);
 
     try {
