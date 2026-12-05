@@ -1484,6 +1484,38 @@ describe("Query expansion cache (#818)", () => {
     }
   });
 
+  test("hybridQuery forwards intent to the expansion LLM", async () => {
+    const store = await createTestStore();
+    try {
+      await insertTestDocument(store.db, "docs", {
+        name: "alpha",
+        title: "Alpha Bravo",
+        body: "# Alpha\n\nalpha bravo charlie content.",
+      });
+      // Production remnic passes intent on essentially every search, and the
+      // fork's remote expansion distills it into the sub-queries. The call
+      // site must hand intent to expandQuery, which forwards it as
+      // options.intent (and folds it into the cache key). Regression guard:
+      // the merge resolution once dropped the intent argument here.
+      const capturedIntents: (string | undefined)[] = [];
+      store.llm = {
+        generateModelName: "intent-wiring-probe",
+        expandQuery: async (_query: string, options?: LLMExpandQueryOptions) => {
+          capturedIntents.push(options?.intent);
+          return [{ type: "lex", text: "charlie" }];
+        },
+      } as any;
+
+      await hybridQuery(store, "alpha bravo", {
+        limit: 5, minScore: 0, skipRerank: true, intent: "triaging a flaky test",
+      });
+
+      expect(capturedIntents).toEqual(["triaging a flaky test"]);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("hybridQuery drops a cached expansion whose sub-queries contributed nothing", async () => {
     const store = await createTestStore();
     try {
@@ -1493,11 +1525,15 @@ describe("Query expansion cache (#818)", () => {
         body: "# Alpha\n\nalpha bravo charlie content.",
       });
       const model = store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL;
-      const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model });
+      // Intent participates in the expansion cache key, so the seed must
+      // carry the same intent hybridQuery passes — otherwise the lookup
+      // misses and the test never exercises the cached path it targets.
+      const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model, intent: "unrelated meta commentary" });
       store.setCachedResult(cacheKey, JSON.stringify([{ type: "lex", query: "zzzqqq wwwuuu" }]));
 
       // intent disables the strong-signal bypass so the cached expansion is
-      // actually consulted; it no longer reaches the expansion model itself.
+      // actually consulted; it also reaches the expansion model (options.intent
+      // and the cache key), which is what production remnic relies on.
       await hybridQuery(store, "alpha bravo", { limit: 5, minScore: 0, skipRerank: true, intent: "unrelated meta commentary" });
 
       // The dud expansion found nothing — it must not survive to poison the
@@ -1517,7 +1553,10 @@ describe("Query expansion cache (#818)", () => {
         body: "# Alpha\n\nalpha bravo charlie content.",
       });
       const model = store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL;
-      const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model });
+      // Intent participates in the expansion cache key, so the seed must
+      // carry the same intent hybridQuery passes — otherwise the lookup
+      // misses and the test never exercises the cached path it targets.
+      const cacheKey = getCacheKey("expandQuery", { query: "alpha bravo", model, intent: "unrelated meta commentary" });
       store.setCachedResult(cacheKey, JSON.stringify([{ type: "lex", query: "charlie" }]));
 
       await hybridQuery(store, "alpha bravo", { limit: 5, minScore: 0, skipRerank: true, intent: "unrelated meta commentary" });
@@ -1543,7 +1582,7 @@ describe("Query expansion cache (#818)", () => {
         { type: "vec", query: "methods for musubi" },
         { type: "lex", query: "musubi reconstruction" },
       ];
-      store.setCachedResult(getCacheKey("expandQuery", { query: "musubi", model: DEFAULT_QUERY_MODEL }), JSON.stringify(cached));
+      store.setCachedResult(getCacheKey("expandQuery", { query: "musubi", model: DEFAULT_QUERY_MODEL, intent: "x" }), JSON.stringify(cached));
 
       await hybridQuery(store, "musubi", { limit: 5, minScore: 0, skipRerank: true, intent: "x" });
 
@@ -1639,7 +1678,7 @@ describe("Query expansion cache (#818)", () => {
         { type: "lex", query: "k" }, { type: "lex", query: "k" }, { type: "lex", query: "k" },
         { type: "vec", query: "v" },
       ];
-      store.setCachedResult(getCacheKey("expandQuery", { query: "q", model: DEFAULT_QUERY_MODEL }), JSON.stringify(cached));
+      store.setCachedResult(getCacheKey("expandQuery", { query: "q", model: DEFAULT_QUERY_MODEL, intent: "x" }), JSON.stringify(cached));
 
       await hybridQuery(store, "q", { limit: 5, minScore: 0, skipRerank: true, intent: "x" });
 
